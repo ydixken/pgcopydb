@@ -9,6 +9,12 @@
 
 static const char unchanged[] = "";
 
+typedef struct FixtureFacts
+{
+	RelationClass classes[5];
+	uint64_t offsets[5];
+} FixtureFacts;
+
 
 static void
 check(bool ok, const char *what)
@@ -119,9 +125,10 @@ commit(SpoolWriter *spool, char lsn)
 static bool
 classify(void *arg, PgoutputRelationCache *relation, RelationClass *class)
 {
-	const RelationClass *classes = arg;
+	FixtureFacts *facts = arg;
 	check(relation->relOid >= 1 && relation->relOid <= 5, "known fixture relation");
-	*class = classes[relation->relOid - 1];
+	*class = facts->classes[relation->relOid - 1];
+	facts->offsets[relation->relOid - 1] = relation->spoolRecordOffset;
 	return true;
 }
 
@@ -216,6 +223,7 @@ main(void)
 	commit(&spool, 30);
 
 	begin(&spool, 32);
+	relation(&spool, 2, 'f', 3, 'q');
 	char truncate[] = { 'T', 0, 0, 0, 2, 2, 0, 0, 0, 1, 0, 0, 0, 2 };
 	message(&spool, truncate, sizeof(truncate));
 	commit(&spool, 32);
@@ -262,11 +270,11 @@ main(void)
 	unsetenv("PGCOPYDB_APPLY_BARRIER_ROWS");
 	check(dispatch_keys_row_limit() == 100000, "default barrier limit");
 	setenv("PGCOPYDB_APPLY_BARRIER_ROWS", "2", 1);
-	RelationClass classes[] = {
-		FACT_KEYED, FACT_KEYLESS, FACT_KEYED, FACT_SERIAL, FACT_BARRIER
+	FixtureFacts facts = {
+		.classes = { FACT_KEYED, FACT_KEYLESS, FACT_KEYED, FACT_SERIAL, FACT_BARRIER }
 	};
 	DispatchKeyExtractor extractor = {
-		.rowLimit = dispatch_keys_row_limit(), .classify = classify, .arg = classes
+		.rowLimit = dispatch_keys_row_limit(), .classify = classify, .arg = &facts
 	};
 	SpoolReader reader = { 0 };
 	StreamContext stream = { 0 };
@@ -324,9 +332,16 @@ main(void)
 	check(read_keys(&extractor, &reader, &stream, &keys) && keys.barrier ==
 		  BARRIER_RELATION,
 		  "barrier relation makes a barrier");
+	uint64_t previousOffset = facts.offsets[1];
 	check(read_keys(&extractor, &reader, &stream, &keys) && keys.barrier ==
 		  BARRIER_TRUNCATE &&
 		  keys.changes == 1, "multi-table TRUNCATE is one barrier change");
+	PgoutputRelationCache *changed = NULL;
+	uint32_t oid = 2;
+	HASH_FIND_INT(stream.pgoutputRelationCache, &oid, changed);
+	check(changed != NULL && facts.offsets[1] > previousOffset &&
+		  facts.offsets[1] == changed->spoolRecordOffset,
+		  "TRUNCATE classifies the changed relation at its new spool offset");
 	check(read_keys(&extractor, &reader, &stream, &keys) && keys.barrier == BARRIER_NONE,
 		  "repeated relation definition is not a barrier");
 	check(read_keys(&extractor, &reader, &stream, &keys) &&

@@ -2,6 +2,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include "env_utils.h"
@@ -10,6 +11,11 @@
 #include "ld_pgoutput.h"
 
 #define LOG_FIRST_SEGMENT "0000000000000001.asg"
+
+typedef enum FixtureKind
+{
+	FIXTURE_KEYED, FIXTURE_CONFLICT, FIXTURE_BARRIERS
+} FixtureKind;
 
 
 static void
@@ -31,7 +37,7 @@ end_lsn(uint64_t seq)
 
 
 static void
-spool_fixture(const char *dirname, unsigned int count, bool conflict)
+spool_fixture(const char *dirname, unsigned int count, FixtureKind fixture)
 {
 	SpoolWriter spool = { 0 };
 	check(spool_writer_open(&spool, dirname, 7, 1, 0, 0, 0), "open dispatch spool");
@@ -49,19 +55,27 @@ spool_fixture(const char *dirname, unsigned int count, bool conflict)
 			[44] = seq >> 8, [45] = seq
 		};
 		char change[] = {
-			'w', [25] = seq <= 2 ? 'I' : 'U', 0, 0, 0, 7,
+			'w', [25] = fixture == FIXTURE_BARRIERS || seq <= 2 ? 'I' : 'U', 0, 0, 0, 7,
 			'N', 0, 1, 't', 0, 0, 0, 1, seq == 2 ? 'b' : 'a'
 		};
+		char truncate[35] = { 'w', [25] = 'T', [29] = 1, [34] = 7 };
 		char commit[51] = {
 			'w', [7] = end >> 8, [8] = end, [25] = 'C',
 			[33] = (end - 1) >> 8, [34] = end - 1, [41] = end >> 8, [42] = end
 		};
+		bool barrier = fixture == FIXTURE_BARRIERS && (seq == 4 || seq == 5);
+		if (fixture == FIXTURE_BARRIERS && (seq == 3 || seq == 6))
+		{
+			change[sizeof(change) - 1] = 'c';
+		}
 
 		check(spool_writer_message(&spool, begin, sizeof(begin)) &&
 			  (seq != 1 || spool_writer_message(&spool, relation, sizeof(relation) -
 												1)) &&
-			  spool_writer_message(&spool, change, sizeof(change)), "write fixture WAL");
-		if (conflict && seq == 3)
+			  spool_writer_message(&spool, barrier ? truncate : change,
+								   barrier ? sizeof(truncate) : sizeof(change)),
+			  "write fixture WAL");
+		if (fixture == FIXTURE_CONFLICT && seq == 3)
 		{
 			change[sizeof(change) - 1] = 'b';
 			check(spool_writer_message(&spool, change, sizeof(change)),
@@ -77,10 +91,10 @@ spool_fixture(const char *dirname, unsigned int count, bool conflict)
 
 static DispatchRunOptions
 open_fixture(char *dirname, DatabaseCatalog *catalog, PGSQL *target,
-			 unsigned int count, bool conflict)
+			 unsigned int count, FixtureKind fixture)
 {
 	check(mkdtemp(dirname) != NULL, "create dispatch fixture directory");
-	spool_fixture(dirname, count, conflict);
+	spool_fixture(dirname, count, fixture);
 	catalog->type = DATABASE_CATALOG_TYPE_SOURCE;
 	sformat(catalog->dbfile, sizeof(catalog->dbfile), "%s/source.db", dirname);
 	check(catalog_init(catalog), "open dispatch fixture catalog");
@@ -181,7 +195,8 @@ test_batches(PGSQL *target, bool failDirectory)
 {
 	char dirname[] = "/tmp/dispatch-batches-XXXXXX";
 	DatabaseCatalog catalog = { 0 };
-	DispatchRunOptions options = open_fixture(dirname, &catalog, target, 260, true);
+	DispatchRunOptions options = open_fixture(dirname, &catalog, target, 260,
+											  FIXTURE_CONFLICT);
 	BatchSync sync = {
 		.options = &options, .stopAt = 259, .failDirectory = failDirectory
 	};
@@ -281,7 +296,8 @@ test_recovery(PGSQL *target)
 {
 	char dirname[] = "/tmp/dispatch-recovery-XXXXXX";
 	DatabaseCatalog catalog = { 0 };
-	DispatchRunOptions options = open_fixture(dirname, &catalog, target, 3, false);
+	DispatchRunOptions options = open_fixture(dirname, &catalog, target, 3,
+											  FIXTURE_KEYED);
 	char path[MAXPGPATH];
 	sformat(path, sizeof(path), "%s/%s", dirname, LOG_FIRST_SEGMENT);
 	shared_store(&options.shared->durableSeq, 2);
@@ -465,7 +481,8 @@ test_index(PGSQL *target, IndexCase scenario)
 	char dirname[] = "/tmp/dispatch-index-XXXXXX";
 	DatabaseCatalog catalog = { 0 };
 	unsigned int count = scenario == INDEX_CUT ? 5 : 3;
-	DispatchRunOptions options = open_fixture(dirname, &catalog, target, count, false);
+	DispatchRunOptions options = open_fixture(dirname, &catalog, target, count,
+											  FIXTURE_KEYED);
 	IndexSync sync = { .options = &options };
 	options.sync = index_sync;
 	options.syncContext = &sync;
@@ -535,6 +552,137 @@ test_index(PGSQL *target, IndexCase scenario)
 }
 
 
+static void
+barrier_check(FollowShared *shared, bool ok, const char *what)
+{
+	if (!ok)
+	{
+		shared_store(&shared->stop, 1);
+	}
+	check(ok, what);
+}
+
+
+static bool
+wait_for_assignment(FollowShared *shared, uint64_t seq)
+{
+	for (int attempt = 0; attempt < 500; attempt++)
+	{
+		if (shared_load(&shared->assignedSeq) >= seq)
+		{
+			return true;
+		}
+		pg_usleep(10000L);
+	}
+	return false;
+}
+
+
+static SpoolAssignmentRecord
+barrier_read(FollowShared *shared, DispatchLogReader *reader, uint64_t seq)
+{
+	SpoolAssignmentRecord record = { 0 };
+	bool found = false;
+	barrier_check(shared, dispatch_log_next(reader, seq, &record, &found) && found &&
+				  record.seq == seq && record.endLSN == end_lsn(seq) && record.worker < 3,
+				  "read the next published barrier fixture assignment");
+	return record;
+}
+
+
+static void
+observe_barriers(const DispatchRunOptions *options)
+{
+	FollowShared *shared = options->shared;
+	DispatchLogReader reader = { 0 };
+	uint64_t workerEnd[3] = { 0 };
+	barrier_check(shared, wait_for_assignment(shared, 3) &&
+				  dispatch_log_open(&reader, options->dirname, 1),
+				  "publish one normal assignment per worker before the barrier run");
+	for (uint64_t seq = 1; seq <= 3; seq++)
+	{
+		SpoolAssignmentRecord normal = barrier_read(shared, &reader, seq);
+		barrier_check(shared, !normal.barrier && normal.waitCount == 0 &&
+					  workerEnd[normal.worker] == 0,
+					  "three independent keys occupy three different workers");
+		workerEnd[normal.worker] = normal.endLSN;
+	}
+
+	shared_store(&shared->durableSeq, 6);
+	barrier_check(shared, wait_for_assignment(shared, 5),
+				  "publish consecutive barriers before either barrier commits");
+
+	SpoolAssignmentRecord first = barrier_read(shared, &reader, 4);
+	SpoolAssignmentRecord last = barrier_read(shared, &reader, 5);
+	barrier_check(shared, first.barrier && last.barrier && first.worker == last.worker,
+				  "assign consecutive barriers to the same worker");
+	SpoolAssignmentRecord barriers[] = { first, last };
+	for (size_t i = 0; i < lengthof(barriers); i++)
+	{
+		const SpoolAssignmentRecord *record = &barriers[i];
+		bool complete = record->waitCount == 2;
+		for (unsigned int wait = 0; wait < record->waitCount; wait++)
+		{
+			unsigned int worker = record->waits[wait].worker;
+			complete = complete && worker < 3 && worker != record->worker &&
+					   record->waits[wait].endLSN == workerEnd[worker];
+		}
+		barrier_check(shared, complete, "each barrier waits for every prior peer worker");
+	}
+
+	for (unsigned int worker = 0; worker < 3; worker++)
+	{
+		barrier_check(shared, shared_publish(&shared->workers[worker], workerEnd[worker]),
+					  "commit the prior normal work");
+	}
+	FollowWorkerProgress *worker = &shared->workers[first.worker];
+	barrier_check(shared, shared_publish(worker, first.endLSN),
+				  "commit the first barrier");
+	for (int attempt = 0; attempt < 20; attempt++)
+	{
+		barrier_check(shared, shared_load(&shared->assignedSeq) == 5,
+					  "normal work waits for the last barrier to commit");
+		pg_usleep(10000L);
+	}
+	barrier_check(shared, shared_publish(worker, last.endLSN) &&
+				  wait_for_assignment(shared, 6),
+				  "resume dispatch after the last barrier");
+	SpoolAssignmentRecord normal = barrier_read(shared, &reader, 6);
+	barrier_check(shared, !normal.barrier && normal.worker == 0 && normal.waitCount == 0,
+				  "post-barrier dispatch starts with no earlier affinity or wait");
+	dispatch_log_close(&reader);
+	shared_store(&shared->stop, 1);
+}
+
+
+static void
+test_barriers(PGSQL *target)
+{
+	char dirname[] = "/tmp/dispatch-barriers-XXXXXX";
+	DatabaseCatalog catalog = { 0 };
+	DispatchRunOptions options = open_fixture(dirname, &catalog, target, 6,
+											  FIXTURE_BARRIERS);
+	options.workerCount = 3;
+	shared_store(&options.shared->durableSeq, 3);
+
+	pid_t observer = fork();
+	check(observer >= 0, "start barrier progress observer");
+	if (observer == 0)
+	{
+		observe_barriers(&options);
+		_exit(0);
+	}
+
+	bool ok = dispatch_run(&options);
+	shared_store(&options.shared->stop, 1);
+	int status = 0;
+	check(waitpid(observer, &status, 0) == observer && WIFEXITED(status) &&
+		  WEXITSTATUS(status) == 0, "barrier progress observer exited cleanly");
+	check(ok, "run dispatcher through the barrier fixture");
+	close_fixture(&options);
+}
+
+
 int
 main(int argc, char **argv)
 {
@@ -557,6 +705,7 @@ main(int argc, char **argv)
 	test_index(&target, INDEX_TORN);
 	test_index(&target, INDEX_WATERMARK);
 	test_index(&target, INDEX_CUT);
+	test_barriers(&target);
 	check(pgsql_rollback(&target), "roll back the dispatcher target fixtures");
 	free(uri);
 	puts("PASS: log");

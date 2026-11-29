@@ -86,7 +86,7 @@ dispatch_map_add(DispatchMap *map, const SpoolIndexRecord *record,
 		return false;
 	}
 
-	/* Barrier ordering is handled by the drain, so only charge its queue work. */
+	/* Barriers are ordered globally, so only charge their queue work. */
 	size_t rowCount = 0;
 	size_t tableCount = 0;
 	if (keys->barrier == BARRIER_NONE)
@@ -593,6 +593,7 @@ typedef struct DispatchRecovery
 	uint64_t lastSeq;
 	uint64_t lastLSN;
 	uint64_t workerEnd[MAX_WAL_WORKERS];
+	unsigned int barrierWorker;
 } DispatchRecovery;
 
 
@@ -675,6 +676,7 @@ dispatch_recover_records(const DispatchRunOptions *options, uint64_t segment,
 		recovery->lastSeq = record.seq;
 		recovery->lastLSN = record.endLSN;
 		recovery->workerEnd[record.worker] = record.endLSN;
+		recovery->barrierWorker = record.barrier ? record.worker : options->workerCount;
 		reader->offset += recordSize;
 	}
 
@@ -1225,13 +1227,46 @@ dispatch_drain(DispatchState *state, const uint64_t *end)
 
 
 static bool
+dispatch_choose_assignment(DispatchState *state, const uint64_t *workerEnd,
+						   unsigned int barrierWorker, DispatchAssignment *assignment)
+{
+	unsigned int workerCount = state->options->workerCount;
+	if (state->keys.barrier == BARRIER_NONE)
+	{
+		return dispatch_assign(&state->map, &state->reader.record, &state->keys,
+							   state->workers, workerCount, assignment);
+	}
+
+	assignment->worker = barrierWorker < workerCount ? barrierWorker :
+						 dispatch_least_loaded(&state->map, state->workers, workerCount);
+	assignment->waitCount = 0;
+	for (unsigned int worker = 0; worker < workerCount; worker++)
+	{
+		if (worker != assignment->worker && workerEnd[worker] != 0)
+		{
+			assignment->waits[assignment->waitCount++] =
+				(DispatchWait) {
+				worker, workerEnd[worker]
+			};
+		}
+	}
+	return true;
+}
+
+
+static bool
 dispatch_loop(DispatchState *state, const DispatchRecovery *recovery)
 {
 	const DispatchRunOptions *options = state->options;
 	uint64_t workerEnd[MAX_WAL_WORKERS] = { 0 };
+	for (unsigned int worker = 0; worker < options->workerCount; worker++)
+	{
+		workerEnd[worker] = recovery->workerEnd[worker];
+	}
+	unsigned int barrierWorker = recovery->barrierWorker;
 
 	/* Drain recovered work until the startup path can rebuild its dependencies. */
-	if (!dispatch_drain(state, recovery->workerEnd))
+	if (!dispatch_drain(state, workerEnd))
 	{
 		return false;
 	}
@@ -1277,12 +1312,13 @@ dispatch_loop(DispatchState *state, const DispatchRecovery *recovery)
 		}
 
 		bool barrier = state->keys.barrier != BARRIER_NONE;
-		if (barrier)
+		if (!barrier && barrierWorker < options->workerCount)
 		{
 			if (!dispatch_drain(state, workerEnd))
 			{
 				return false;
 			}
+			dispatch_map_clear(&state->map);
 		}
 		while (!dispatch_stopping(state) &&
 			   (cut = shared_load(&options->shared->cut)) > 0 && txn->endLSN > cut)
@@ -1297,8 +1333,7 @@ dispatch_loop(DispatchState *state, const DispatchRecovery *recovery)
 			break;
 		}
 		DispatchAssignment assignment;
-		if (!dispatch_assign(&state->map, txn, &state->keys, state->workers,
-							 options->workerCount, &assignment) ||
+		if (!dispatch_choose_assignment(state, workerEnd, barrierWorker, &assignment) ||
 			!dispatch_map_add(&state->map, txn, assignment.worker, &state->keys))
 		{
 			log_error("Failed to assign transaction %" PRIu64, txn->seq);
@@ -1320,15 +1355,12 @@ dispatch_loop(DispatchState *state, const DispatchRecovery *recovery)
 			return false;
 		}
 		dispatch_count_writers(state);
+		barrierWorker = barrier ? assignment.worker : options->workerCount;
 		workerEnd[assignment.worker] = txn->endLSN;
 		state->hasRecord = false;
 
 		if ((state->batchCount == DISPATCH_BATCH_MAX || dispatch_starving(state)) &&
 			!dispatch_flush(state))
-		{
-			return false;
-		}
-		if (barrier && !dispatch_drain(state, workerEnd))
 		{
 			return false;
 		}
@@ -1361,7 +1393,7 @@ dispatch_run(const DispatchRunOptions *options)
 	};
 	dispatch_keys_init(&state.keys);
 
-	DispatchRecovery recovery = { 0 };
+	DispatchRecovery recovery = { .barrierWorker = options->workerCount };
 	bool ok = spool_reader_open(&state.reader, options->dirname, state.watermark);
 
 	/* W picks a segment, but validate its index order before dropping old records. */

@@ -137,6 +137,7 @@ typedef struct ApplyTxnState
 	bool done;                  /* the COMMIT, ROLLBACK or degrade row came */
 	bool rolledBack;
 	bool degrade;
+	bool hasTruncate;
 	char commitTimestamp[PG_MAX_TIMESTAMP];
 	TargetRelkind *sentRefresh;
 } ApplyTxnState;
@@ -702,6 +703,10 @@ worker_next_action(const WorkerDecision *state)
 		(state->assignedElsewhere || state->endLSN <= state->origin))
 	{
 		return WORKER_SKIP;
+	}
+	if (state->groupOpen && state->barrier && !state->groupBarrier)
+	{
+		return WORKER_COMMIT;
 	}
 	if (!state->hasRecord || (state->cut != 0 && state->endLSN > state->cut))
 	{
@@ -1327,6 +1332,7 @@ typedef struct ApplyWorker
 	uint64_t scannedLSN;
 	bool opened;
 	bool hasRecord;
+	bool groupBarrier;
 	int64_t lastSent;
 	double idleSeconds;
 	double waitSeconds;
@@ -1524,9 +1530,13 @@ worker_send(ApplyWorker *worker)
 	ApplyTxnState state;
 
 	shared_store(&worker->progress->sendingSeq, record->seq);
-	if (!context->groupOpen && !stream_apply_spool_group_open(context))
+	if (!context->groupOpen)
 	{
-		return false;
+		if (!stream_apply_spool_group_open(context))
+		{
+			return false;
+		}
+		worker->groupBarrier = worker->assignment.barrier;
 	}
 
 	stream_apply_txn_init(&state, context, record->xid, record->endLSN);
@@ -1550,7 +1560,9 @@ worker_send(ApplyWorker *worker)
 		worker_close_reader(worker);
 		return settled;
 	}
-	return true;
+
+	/* Release TRUNCATE's exclusive locks before starting the next member. */
+	return !state.hasTruncate || worker_commit(worker);
 }
 
 
@@ -1604,9 +1616,11 @@ worker_loop(ApplyWorker *worker)
 						  feGetCurrentTimestamp() - context->groupStart >= limits.ms *
 						  1000LL ||
 						  (own && worker->assignment.endLSN == context->groupBreakLSN),
+			.groupBarrier = worker->groupBarrier,
 			.hasRecord = worker->hasRecord,
 			.assignedElsewhere = worker->hasRecord && !own,
 			.waiting = own && worker_waits(worker, false),
+			.barrier = own && worker->assignment.barrier,
 			.holdGeneration = shared_load(&shared->holdGeneration),
 			.acknowledgedHold = shared_load(&worker->progress->holdGeneration),
 			.seq = worker->assignment.seq,
@@ -2778,6 +2792,7 @@ stream_apply_txn_stmt(ApplyTxnState *state, ReplayDBStmt *s)
 
 	/* DML row (INSERT / UPDATE / DELETE / TRUNCATE) */
 	++state->rows;
+	state->hasTruncate |= s->action == STREAM_ACTION_TRUNCATE;
 
 	/*
 	 * If the target relation is a materialized view, skip the DML and

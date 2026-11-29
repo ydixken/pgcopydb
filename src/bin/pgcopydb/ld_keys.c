@@ -281,6 +281,23 @@ keys_change(DispatchKeyExtractor *extractor, SpoolReader *reader,
 		{
 			return false;
 		}
+
+		/* TRUNCATE can be the first use of a changed relation definition. */
+		pos++;
+		while (pos < len)
+		{
+			uint32_t oid = pgout_u32(buf, &pos, len);
+			PgoutputRelationCache *rel = NULL;
+			HASH_FIND_INT(context->pgoutputRelationCache, &oid, rel);
+			DispatchKeyRelation *state = NULL;
+			bool changed = false;
+			if (rel == NULL ||
+				!keys_relation(extractor, &reader->relations, rel, &state, &changed))
+			{
+				return false;
+			}
+		}
+
 		if (keys->barrier == BARRIER_NONE)
 		{
 			keys->barrier = BARRIER_TRUNCATE;

@@ -1,0 +1,12 @@
+# check: normal work waits for the last barrier to commit
+--- a/src/bin/pgcopydb/ld_dispatch.c
++++ b/src/bin/pgcopydb/ld_dispatch.c
+@@ -1310,7 +1310,7 @@
+ 		}
+ 
+ 		bool barrier = state->keys.barrier != BARRIER_NONE;
+-		if (!barrier && barrierWorker < options->workerCount)
++		if (false && !barrier && barrierWorker < options->workerCount)
+ 		{
+ 			if (!dispatch_drain(state, workerEnd))
+ 			{

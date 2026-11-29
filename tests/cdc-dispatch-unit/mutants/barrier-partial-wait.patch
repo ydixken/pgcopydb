@@ -1,0 +1,12 @@
+# check: each barrier waits for every prior peer worker
+--- a/src/bin/pgcopydb/ld_dispatch.c
++++ b/src/bin/pgcopydb/ld_dispatch.c
+@@ -1240,7 +1240,7 @@
+ 	assignment->worker = barrierWorker < workerCount ? barrierWorker :
+ 						 dispatch_least_loaded(&state->map, state->workers, workerCount);
+ 	assignment->waitCount = 0;
+-	for (unsigned int worker = 0; worker < workerCount; worker++)
++	for (unsigned int worker = 0; worker < workerCount - 1; worker++)
+ 	{
+ 		if (worker != assignment->worker && workerEnd[worker] != 0)
+ 		{

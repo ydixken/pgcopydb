@@ -23,9 +23,11 @@ typedef struct WorkerDecision
 	bool go;
 	bool groupOpen;
 	bool groupLimit;
+	bool groupBarrier;
 	bool hasRecord;
 	bool assignedElsewhere;
 	bool waiting;
+	bool barrier;
 	uint64_t holdGeneration;
 	uint64_t acknowledgedHold;
 	uint64_t seq;

@@ -126,6 +126,24 @@ main(void)
 			WORKER_COMMIT
 		},
 		{
+			"commit the normal group before sending the first barrier",
+			{ .go = true, .groupOpen = true, .hasRecord = true, .barrier = true,
+			  .endLSN = 300, .origin = 100 },
+			WORKER_COMMIT
+		},
+		{
+			"send consecutive barriers in the same open group",
+			{ .go = true, .groupOpen = true, .hasRecord = true, .barrier = true,
+			  .groupBarrier = true, .endLSN = 300, .origin = 100 },
+			WORKER_SEND
+		},
+		{
+			"skip a peer barrier without committing the current group",
+			{ .go = true, .groupOpen = true, .hasRecord = true, .barrier = true,
+			  .assignedElsewhere = true, .endLSN = 300, .origin = 100 },
+			WORKER_SKIP
+		},
+		{
 			"wait for unmet progress with no group open",
 			{ .go = true, .hasRecord = true, .waiting = true, .endLSN = 300,
 			  .origin = 200 },
