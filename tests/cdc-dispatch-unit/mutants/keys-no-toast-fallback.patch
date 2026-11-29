@@ -1,0 +1,11 @@
+# check: new TOAST key uses the old tuple value
+--- a/src/bin/pgcopydb/ld_keys.c
++++ b/src/bin/pgcopydb/ld_keys.c
+@@ -247,7 +247,6 @@
+ 						  rel->nspname, rel->relname, attr->attname);
+ 				return false;
+ 			}
+-			field = old[col];
+ 		}
+ 
+ 		if (retain)

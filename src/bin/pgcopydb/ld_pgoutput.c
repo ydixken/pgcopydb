@@ -54,7 +54,7 @@
  * All bounds-check against bufLen; log_error + return 0/NULL on overflow.
  * ----------
  */
-static uint8_t
+uint8_t
 pgout_u8(const char *buf, int *pos, int bufLen)
 {
 	if (*pos + 1 > bufLen)
@@ -67,7 +67,7 @@ pgout_u8(const char *buf, int *pos, int bufLen)
 }
 
 
-static int16_t
+int16_t
 pgout_i16(const char *buf, int *pos, int bufLen)
 {
 	if (*pos + 2 > bufLen)

@@ -1,0 +1,12 @@
+# check: UPDATE takes the old key and the new key
+--- a/src/bin/pgcopydb/ld_keys.c
++++ b/src/bin/pgcopydb/ld_keys.c
+@@ -348,7 +348,7 @@
+ 			old = extractor->oldFields;
+ 		}
+ 
+-		if (!keys_tuple(buf, len, &pos, rel, old, NULL, retain, &keys->rows))
++		if (!keys_tuple(buf, len, &pos, rel, old, NULL, false, &keys->rows))
+ 		{
+ 			return false;
+ 		}

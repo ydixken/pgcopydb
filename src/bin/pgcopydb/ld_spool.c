@@ -20,6 +20,7 @@
 #include "file_utils.h"
 #include "ld_pgoutput.h"
 #include "ld_spool.h"
+#include "ld_stream.h"
 #include "log.h"
 #include "pg_utils.h"
 
@@ -886,11 +887,18 @@ spool_relation_cursor_advance(SpoolRelationCursor *cursor,
 		entry->applied = true;
 
 		/* the decoder of 9d8b660 reads no TYPE message */
-		if (message[0] == 'R' && !spool_relation_superseded(cursor, i) &&
-			!pgoutput_replace_relation(context, message, (int) entry->length))
+		if (message[0] == 'R' && !spool_relation_superseded(cursor, i))
 		{
-			/* errors have already been logged */
-			return false;
+			if (!pgoutput_replace_relation(context, message, (int) entry->length))
+			{
+				return false;
+			}
+
+			int pos = 1;
+			uint32_t oid = pgout_u32(message, &pos, entry->length);
+			PgoutputRelationCache *relation = NULL;
+			HASH_FIND_INT(context->pgoutputRelationCache, &oid, relation);
+			relation->spoolRecordOffset = entry->offset - SPOOL_RELATION_HEADER_SIZE;
 		}
 	}
 

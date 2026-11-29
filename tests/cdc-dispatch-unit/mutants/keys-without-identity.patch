@@ -1,0 +1,12 @@
+# check: relation without identity flags has no row key
+--- a/src/bin/pgcopydb/ld_keys.c
++++ b/src/bin/pgcopydb/ld_keys.c
+@@ -257,7 +257,7 @@
+ 		hasKey = true;
+ 	}
+ 
+-	if (retain && hasKey)
++	if (retain && (hasKey || rel->replicaIdentity == 'n'))
+ 	{
+ 		uint64_t row = ((uint64_t) high << 32) | low;
+ 		appendBinaryPQExpBuffer(rows, (const char *) &row, sizeof(row));

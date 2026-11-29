@@ -48,6 +48,7 @@ typedef struct PgoutputRelationCache
 	char relname[PG_NAMEDATALEN];
 	char replicaIdentity;           /* 'd', 'i', 'f', 'n' */
 	int natts;
+	uint64_t spoolRecordOffset;     /* start of the resolved RELATION record */
 	PgoutputAttrCache *attrs;       /* colIndex → attr, NULL-terminated uthash */
 	UT_hash_handle hh;
 } PgoutputRelationCache;
@@ -115,6 +116,8 @@ bool pgoutput_spool_change(struct StreamContext *context,
 						   const char *buf, int bufLen,
 						   struct LogicalTransactionStatement *stmt, bool *skip);
 
+uint8_t pgout_u8(const char *buf, int *pos, int bufLen);
+int16_t pgout_i16(const char *buf, int *pos, int bufLen);
 uint32_t pgout_u32(const char *buf, int *pos, int bufLen);
 uint64_t pgout_u64(const char *buf, int *pos, int bufLen);
 

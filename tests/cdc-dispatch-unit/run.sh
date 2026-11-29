@@ -16,18 +16,18 @@ for obj in *.o; do
 done
 
 "${cc[@]}" -Dmain=pgcopydb_main -Wno-missing-prototypes -c main.c -o /tmp/main.o
-for name in dispatch facts; do
+for name in dispatch facts keys; do
     "${cc[@]}" -I. -c "${here}/${name}.c" -o "/tmp/${name}.o"
 done
 
 link_test() {
-    for name in dispatch facts; do
+    for name in dispatch facts keys; do
         "${cc[@]}" "/tmp/${name}.o" /tmp/main.o "${objs[@]}" "${libs[@]}" -o "/tmp/${name}"
     done
 }
 
 run_tests() {
-    /tmp/dispatch && /tmp/facts
+    /tmp/dispatch && /tmp/facts && /tmp/keys
 }
 
 link_test

@@ -1,0 +1,12 @@
+# check: INSERT uses each new tuple
+--- a/src/bin/pgcopydb/ld_keys.c
++++ b/src/bin/pgcopydb/ld_keys.c
+@@ -362,7 +362,7 @@
+ 	}
+ 
+ 	return action != 'D' && tag == 'N' &&
+-		   keys_tuple(buf, len, &pos, rel, NULL, old, retain,
++		   keys_tuple(buf, len, &pos, rel, NULL, old, false,
+ 					  &keys->rows) &&
+ 		   pos == len;
+ }
