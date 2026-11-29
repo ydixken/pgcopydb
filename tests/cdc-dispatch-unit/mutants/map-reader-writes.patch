@@ -1,0 +1,14 @@
+# check: table readers keep the last table writer
+--- a/src/bin/pgcopydb/ld_dispatch.c
++++ b/src/bin/pgcopydb/ld_dispatch.c
+@@ -130,10 +130,6 @@
+ 		DispatchTableKey table;
+ 		const char *data = keys->tables.data + i * sizeof(table);
+ 		memcpy(&table, data, sizeof(table)); /* IGNORE-BANNED */
+-		if (!table.writer)
+-		{
+-			continue;
+-		}
+ 		if (!dispatch_map_write(map, txn, worker, (DispatchMapKey) { table.oid, true }))
+ 		{
+ 			return false;

@@ -15,19 +15,22 @@ for obj in *.o; do
     test "${obj}" = main.o || objs+=("${obj}")
 done
 
+names=(dispatch facts keys map)
 "${cc[@]}" -Dmain=pgcopydb_main -Wno-missing-prototypes -c main.c -o /tmp/main.o
-for name in dispatch facts keys; do
+for name in "${names[@]}"; do
     "${cc[@]}" -I. -c "${here}/${name}.c" -o "/tmp/${name}.o"
 done
 
 link_test() {
-    for name in dispatch facts keys; do
+    for name in "${names[@]}"; do
         "${cc[@]}" "/tmp/${name}.o" /tmp/main.o "${objs[@]}" "${libs[@]}" -o "/tmp/${name}"
     done
 }
 
 run_tests() {
-    /tmp/dispatch && /tmp/facts && /tmp/keys
+    for name in "${names[@]}"; do
+        "/tmp/${name}" || return "$?"
+    done
 }
 
 link_test

@@ -1,0 +1,12 @@
+# check: releasing the older writer preserves its replacement
+--- a/src/bin/pgcopydb/ld_dispatch.c
++++ b/src/bin/pgcopydb/ld_dispatch.c
+@@ -155,7 +155,7 @@
+ 		for (size_t i = 0; i < txn->keyCount; i++)
+ 		{
+ 			DispatchMapEntry *entry = dispatch_map_entry(map, txn->keys[i]);
+-			if (entry != NULL && entry->writer.seq == txn->seq)
++			if (entry != NULL)
+ 			{
+ 				HASH_DEL(map->entries, entry);
+ 				free(entry);
