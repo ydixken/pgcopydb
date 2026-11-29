@@ -1,0 +1,21 @@
+# check: lower want preserves higher mark
+--- a/src/bin/pgcopydb/ld_shared.c
++++ b/src/bin/pgcopydb/ld_shared.c
+@@ -79,16 +79,7 @@
+ void
+ shared_raise_want(FollowWorkerProgress *worker, uint64_t want)
+ {
+-	uint64_t previous = shared_load(&worker->want);
+-
+-	while (previous < want)
+-	{
+-		if (__atomic_compare_exchange_n(&worker->want, &previous, want, false,
+-										__ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+-		{
+-			return;
+-		}
+-	}
++	shared_store(&worker->want, want);
+ }
+ 
+ 

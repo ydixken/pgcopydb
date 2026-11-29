@@ -16,6 +16,7 @@
 #include "schema.h"
 #include "string_utils.h"
 #include "ld_pgoutput.h"
+#include "ld_shared.h"
 #include "ld_spool.h"
 
 #define OUTPUT_BEGIN "BEGIN; -- "
@@ -762,6 +763,7 @@ struct StreamSpecs
 	int coordPort;
 
 	int walWorkers;
+	FollowShared *shared;       /* inherited by the single-slot follow children */
 	FollowMode followMode;
 	bool walWorker;             /* this process is one of walWorkers */
 	int walWorkerIndex;         /* which WAL worker, with walWorker */
@@ -815,6 +817,7 @@ bool stream_init_timeline(StreamSpecs *specs, LogicalStreamClient *stream);
 bool stream_open_raw_spool(StreamSpecs *specs, LogicalStreamClient *stream);
 
 bool startLogicalStreaming(StreamSpecs *specs);
+bool stream_record_receive_end(StreamSpecs *specs, uint64_t writtenLSN);
 bool streamCheckResumePosition(StreamSpecs *specs);
 
 bool streamWrite(LogicalStreamContext *context);

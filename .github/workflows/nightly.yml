@@ -189,6 +189,7 @@ jobs:
           - cdc-wal-workers-idle
           - wal-workers-assign
           - cdc-spool-format
+          - cdc-dispatch-unit
           - cdc-spool-settings
           - cdc-spool-resend
           - cdc-spool-relation

@@ -1,0 +1,11 @@
+services:
+  test:
+    image: cdc-dispatch-unit
+    build:
+      context: ../..
+      target: build
+      args:
+        PGVERSION: ${PGVERSION:-16}
+    environment:
+      PGCOPYDB_FOLLOW_MODE: performance
+    command: /usr/src/pgcopydb/tests/cdc-dispatch-unit/run.sh

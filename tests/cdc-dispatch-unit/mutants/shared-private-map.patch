@@ -1,0 +1,12 @@
+# check: parent sees child's publication
+--- a/src/bin/pgcopydb/ld_shared.c
++++ b/src/bin/pgcopydb/ld_shared.c
+@@ -20,7 +20,7 @@
+ 	}
+ 
+ 	FollowShared *shared = mmap(NULL, sizeof(*shared), PROT_READ | PROT_WRITE,
+-								MAP_SHARED | MAP_ANONYMOUS, -1, 0);
++								MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+ 	if (shared == MAP_FAILED)
+ 	{
+ 		log_error("Failed to map shared follow progress: %m");

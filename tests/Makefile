@@ -18,7 +18,7 @@ all: pagila pagila-multi-steps blobs unit filtering extensions \
 	 cdc-receive-status-interval cdc-apply-wakeup catalog-stmt-cache \
 	 cdc-receive-group-commit cdc-endpos-before-txn cdc-origin-source cdc-wal-workers \
 	 cdc-wal-workers-endpos cdc-wal-workers-fk cdc-wal-workers-resume \
-	 cdc-wal-workers-idle wal-workers-assign cdc-spool-format \
+	 cdc-wal-workers-idle wal-workers-assign cdc-spool-format cdc-dispatch-unit \
 	 cdc-spool-settings cdc-spool-resend cdc-spool-relation \
 	 cdc-follow-mode cdc-layout-refusal \
 	 cdc-parallel-differential \
@@ -212,7 +212,7 @@ wal-workers-assign:
 	$(MAKE) -C $@
 
 # builds its own image from the build stage of the top-level Dockerfile
-cdc-spool-format:
+cdc-spool-format cdc-dispatch-unit:
 	$(MAKE) -C $@
 
 cdc-parallel-crash: build
@@ -366,7 +366,7 @@ clean-images:
 .PHONY: cdc-receive-reconnect-dying-source cdc-receive-status-interval cdc-apply-wakeup
 .PHONY: catalog-stmt-cache cdc-receive-group-commit cdc-endpos-before-txn cdc-origin-source cdc-wal-workers
 .PHONY: cdc-wal-workers-endpos cdc-wal-workers-fk cdc-wal-workers-resume
-.PHONY: cdc-wal-workers-idle wal-workers-assign cdc-spool-format cdc-parallel-crash
+.PHONY: cdc-wal-workers-idle wal-workers-assign cdc-spool-format cdc-dispatch-unit cdc-parallel-crash
 .PHONY: cdc-spool-settings cdc-follow-mode cdc-layout-refusal
 .PHONY: cdc-origin-source-performance cdc-spool-resend cdc-spool-relation
 .PHONY: cdc-wal-workers-idle wal-workers-assign cdc-spool-format

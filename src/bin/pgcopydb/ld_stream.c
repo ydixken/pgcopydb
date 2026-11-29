@@ -713,6 +713,11 @@ stream_open_raw_spool(StreamSpecs *specs, LogicalStreamClient *stream)
 	}
 
 	privateContext->spoolOpen = true;
+	if (specs->shared != NULL)
+	{
+		/* Resume can have a durable backlog before the next source message. */
+		shared_store(&specs->shared->durableSeq, privateContext->spool.nextSeq - 1);
+	}
 	privateContext->lastDurableCommitLSN =
 		Max(privateContext->lastDurableCommitLSN,
 			privateContext->spool.lastEndLSN);
@@ -920,28 +925,29 @@ startLogicalStreaming(StreamSpecs *specs)
 		}
 	}
 
-	/*
-	 * Record that the receive process has finished.  The pipe signal was
-	 * already sent from streamCloseFile; pipeline_state_end makes it durable
-	 * in the sentinel database for restart recovery.
-	 */
-	uint64_t endLSN = privateContext->endpos != InvalidXLogRecPtr
-					  ? privateContext->endpos
-					  : context.tracking->written_lsn;
-
-	/* a WAL worker records what it signalled, which a raised endpos is not */
-	if (specs->walWorker)
-	{
-		endLSN = privateContext->doneLSN;
-	}
-
 	if (privateContext->rawSpool)
 	{
 		spool_writer_close(&(privateContext->spool));
 	}
 
-	(void) pipeline_state_end(specs->sourceDB, "receive", endLSN, true);
-	return true;
+	return stream_record_receive_end(specs, context.tracking->written_lsn) ||
+		   specs->shared == NULL;
+}
+
+
+/* A coordinated receive records only the endpos it actually signalled. */
+bool
+stream_record_receive_end(StreamSpecs *specs, uint64_t writtenLSN)
+{
+	StreamContext *stream = &specs->private;
+	uint64_t endLSN = stream->endpos == InvalidXLogRecPtr ? writtenLSN : stream->endpos;
+
+	if (specs->walWorker || specs->shared != NULL)
+	{
+		endLSN = stream->doneLSN;
+	}
+
+	return pipeline_state_end(specs->sourceDB, "receive", endLSN, true);
 }
 
 
@@ -1074,6 +1080,11 @@ stream_commit_batch(LogicalStreamContext *context, int trigger)
 		{
 			privateContext->fatal = true;
 			return false;
+		}
+		if (privateContext->specs != NULL && privateContext->specs->shared != NULL)
+		{
+			shared_store(&privateContext->specs->shared->durableSeq,
+						 privateContext->spool.nextSeq - 1);
 		}
 	}
 	else if (!ld_store_output_commit(privateContext->outputDB))
@@ -1569,8 +1580,10 @@ streamCloseFile(LogicalStreamContext *context, bool time_to_abort)
 		uint64_t done_lsn = Max(context->cur_record_lsn, privateContext->endpos);
 		uint64_t confirm_lsn = InvalidXLogRecPtr;
 
-		/* a WAL worker advances to this LSN: its endpos, or none after a signal */
-		if (specs != NULL && specs->walWorker)
+		/* A coordinated finish needs the exact endpos and its safe confirm LSN. */
+		bool parallel = privateContext->rawSpool &&
+						specs != NULL && specs->shared != NULL;
+		if (specs != NULL && (specs->walWorker || parallel))
 		{
 			done_lsn =
 				asked_to_stop || asked_to_stop_fast || asked_to_quit
@@ -1594,6 +1607,13 @@ streamCloseFile(LogicalStreamContext *context, bool time_to_abort)
 						 specs->slot.slotName,
 						 specs->origin);
 			}
+		}
+
+		if (parallel)
+		{
+			/* A reader that sees done must also see the matching confirm LSN. */
+			shared_store(&specs->shared->confirmLSN, confirm_lsn);
+			shared_store(&specs->shared->doneLSN, done_lsn);
 		}
 
 		log_info("streamCloseFile: receive done at %X/%X, signalling transform",
