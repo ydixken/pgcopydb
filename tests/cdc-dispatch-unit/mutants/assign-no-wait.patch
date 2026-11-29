@@ -1,0 +1,21 @@
+# check: wait on each other worker at its latest conflict including a hash collision
+--- a/src/bin/pgcopydb/ld_dispatch.c
++++ b/src/bin/pgcopydb/ld_dispatch.c
+@@ -363,17 +363,6 @@
+ 		if (votes[worker] > votes[assignment->worker])
+ 		{
+ 			assignment->worker = worker;
+-		}
+-	}
+-
+-	for (unsigned int worker = 0; worker < workerCount; worker++)
+-	{
+-		if (worker != assignment->worker && waitLSN[worker] != 0)
+-		{
+-			assignment->waits[assignment->waitCount++] =
+-				(DispatchWait) {
+-				worker, waitLSN[worker]
+-			};
+ 		}
+ 	}
+ 

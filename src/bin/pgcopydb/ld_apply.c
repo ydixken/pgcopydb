@@ -638,6 +638,17 @@ apply_group_limit(const char *name, int fallback)
 }
 
 
+ApplyGroupLimits
+apply_group_limits(void)
+{
+	ApplyGroupLimits limits;
+	limits.txns = apply_group_limit("PGCOPYDB_APPLY_GROUP_TXNS", 100);
+	limits.rows = apply_group_limit("PGCOPYDB_APPLY_GROUP_ROWS", 10000);
+	limits.ms = apply_group_limit("PGCOPYDB_APPLY_GROUP_MS", 200);
+	return limits;
+}
+
+
 /* the idle wait of a pass that found no transaction to send, in ms */
 #define APPLY_SPOOL_IDLE_MS 10
 
@@ -859,15 +870,13 @@ stream_apply_spool(StreamSpecs *specs, StreamApplyContext *context)
 	specs->private.applyState = &current;
 
 	/* PGCOPYDB_APPLY_GROUP_TXNS=1 applies one source transaction per COMMIT */
-	int groupMaxTxns = apply_group_limit("PGCOPYDB_APPLY_GROUP_TXNS", 100);
-	int groupMaxRows = apply_group_limit("PGCOPYDB_APPLY_GROUP_ROWS", 10000);
-	int groupMaxMs = apply_group_limit("PGCOPYDB_APPLY_GROUP_MS", 200);
+	ApplyGroupLimits group = apply_group_limits();
 
 	log_info("Applying CDC changes from the raw spool \"%s\" after LSN %X/%X, "
 			 "up to %d transactions, %d rows or %d ms per target transaction",
 			 context->paths.dir,
 			 LSN_FORMAT_ARGS(context->previousLSN),
-			 groupMaxTxns, groupMaxRows, groupMaxMs);
+			 group.txns, group.rows, group.ms);
 
 	context->groupOpen = false;
 	context->groupCursorLSN = context->previousLSN;
@@ -1213,9 +1222,9 @@ stream_apply_spool(StreamSpecs *specs, StreamApplyContext *context)
 		current.last_txn_end_lsn = record->endLSN;
 		current.last_txn_complete = true;
 
-		if (context->groupTxns < groupMaxTxns &&
-			context->groupRows < groupMaxRows &&
-			feGetCurrentTimestamp() - context->groupStart < groupMaxMs * 1000LL)
+		if (context->groupTxns < group.txns &&
+			context->groupRows < group.rows &&
+			feGetCurrentTimestamp() - context->groupStart < group.ms * 1000LL)
 		{
 			continue;
 		}

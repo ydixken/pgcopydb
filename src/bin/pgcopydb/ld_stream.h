@@ -950,6 +950,14 @@ bool parseWal2jsonMessage(StreamContext *privateContext,
 						  JSON_Value *json);
 
 /* ld_apply.c */
+typedef struct ApplyGroupLimits
+{
+	int txns;
+	int rows;
+	int ms;
+} ApplyGroupLimits;
+
+ApplyGroupLimits apply_group_limits(void);
 bool stream_apply_marker_at_endpos(DatabaseCatalog *sourceDB, uint64_t endpos);
 bool stream_endpos_done_before(DatabaseCatalog *sourceDB, bool rawSpool,
 							   uint64_t endpos, uint64_t replayLSN);

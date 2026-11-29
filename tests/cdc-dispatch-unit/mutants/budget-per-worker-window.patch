@@ -1,0 +1,21 @@
+# check: busy worker can use unused budget of idle workers
+--- a/src/bin/pgcopydb/ld_dispatch.c
++++ b/src/bin/pgcopydb/ld_dispatch.c
+@@ -391,13 +391,13 @@
+ 		return false;
+ 	}
+ 
+-	uint64_t txnLimit = 4ULL * workerCount * groupMaxTxns;
+-	uint64_t rowLimit = 4ULL * workerCount * groupMaxRows;
+-	uint64_t txns = 0;
+-	uint64_t rows = 0;
++	uint64_t txnLimit = 4ULL * groupMaxTxns;
++	uint64_t rowLimit = 4ULL * groupMaxRows;
+ 
+ 	for (unsigned int worker = 0; worker < workerCount; worker++)
+ 	{
++		uint64_t txns = 0;
++		uint64_t rows = 0;
+ 		for (const DispatchTxn *txn = map->workers[worker].head;
+ 			 txn != NULL; txn = txn->next)
+ 		{

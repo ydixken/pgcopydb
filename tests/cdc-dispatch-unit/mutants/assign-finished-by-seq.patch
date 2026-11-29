@@ -1,0 +1,12 @@
+# check: only commit end progress satisfies a dependency
+--- a/src/bin/pgcopydb/ld_dispatch.c
++++ b/src/bin/pgcopydb/ld_dispatch.c
+@@ -313,7 +313,7 @@
+ 			valid = false;
+ 			break;
+ 		}
+-		if (writer->endLSN > workers[writer->worker].progress)
++		if (writer->seq > workers[writer->worker].progress)
+ 		{
+ 			deps[depCount++] = writer;
+ 		}

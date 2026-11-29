@@ -3,6 +3,7 @@
 
 #include "defaults.h"
 #include "ld_keys.h"
+#include "ld_shared.h"
 
 typedef struct DispatchMapKey
 {
@@ -43,6 +44,19 @@ typedef struct DispatchMap
 	size_t peak;
 } DispatchMap;
 
+typedef struct DispatchWait
+{
+	unsigned int worker;
+	uint64_t endLSN;
+} DispatchWait;
+
+typedef struct DispatchAssignment
+{
+	unsigned int worker;
+	unsigned int waitCount;
+	DispatchWait waits[MAX_WAL_WORKERS - 1];
+} DispatchAssignment;
+
 const DispatchWriter * dispatch_map_find(const DispatchMap *map, uint64_t hash, bool
 										 table);
 
@@ -55,5 +69,12 @@ bool dispatch_map_replay(DispatchMap *map, const SpoolIndexRecord *txn,
 void dispatch_map_release(DispatchMap *map, unsigned int worker, uint64_t progress);
 void dispatch_map_clear(DispatchMap *map);
 void dispatch_map_free(DispatchMap *map);
+
+/* Pass a local snapshot of the shared worker fields. */
+bool dispatch_assign(const DispatchMap *map, const SpoolIndexRecord *txn,
+					 const DispatchKeys *keys, const FollowWorkerProgress *workers,
+					 unsigned int workerCount, DispatchAssignment *assignment);
+bool dispatch_budget_open(const DispatchMap *map, const FollowWorkerProgress *workers,
+						  unsigned int workerCount, int groupMaxTxns, int groupMaxRows);
 
 #endif

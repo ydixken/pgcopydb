@@ -207,3 +207,213 @@ dispatch_map_free(DispatchMap *map)
 	}
 	map->peak = 0;
 }
+
+
+static unsigned int
+dispatch_least_loaded(const DispatchMap *map, const FollowWorkerProgress *workers,
+					  unsigned int workerCount)
+{
+	unsigned int best = 0;
+	uint64_t leastRows = UINT64_MAX;
+
+	for (unsigned int worker = 0; worker < workerCount && leastRows > 0; worker++)
+	{
+		uint64_t rows = 0;
+		for (const DispatchTxn *txn = map->workers[worker].head;
+			 txn != NULL && rows < leastRows; txn = txn->next)
+		{
+			if (txn->endLSN > workers[worker].progress)
+			{
+				rows += Min(txn->changes, leastRows - rows);
+			}
+		}
+		if (rows < leastRows)
+		{
+			leastRows = rows;
+			best = worker;
+		}
+	}
+
+	return best;
+}
+
+
+static int
+dispatch_writer_compare(const void *left, const void *right)
+{
+	const DispatchWriter *a = *(const DispatchWriter *const *) left;
+	const DispatchWriter *b = *(const DispatchWriter *const *) right;
+	return (a->seq > b->seq) - (a->seq < b->seq);
+}
+
+
+bool
+dispatch_assign(const DispatchMap *map, const SpoolIndexRecord *txn,
+				const DispatchKeys *keys, const FollowWorkerProgress *workers,
+				unsigned int workerCount, DispatchAssignment *assignment)
+{
+	if (workerCount == 0 || workerCount > MAX_WAL_WORKERS ||
+		txn->seq == 0 || txn->endLSN == 0)
+	{
+		return false;
+	}
+
+	size_t rowCount = keys->rows.len / sizeof(uint64_t);
+	size_t tableCount = keys->tables.len / sizeof(DispatchTableKey);
+	size_t keyCount = rowCount + tableCount;
+
+	const DispatchWriter *inlineDeps[16];
+	const DispatchWriter **deps = inlineDeps;
+	if (keyCount > sizeof(inlineDeps) / sizeof(inlineDeps[0]))
+	{
+		if (keyCount > SIZE_MAX / sizeof(*deps))
+		{
+			return false;
+		}
+		deps = malloc(keyCount * sizeof(*deps));
+		if (deps == NULL)
+		{
+			return false;
+		}
+	}
+
+	size_t depCount = 0;
+	bool valid = true;
+	for (size_t i = 0; i < keyCount; i++)
+	{
+		DispatchMapKey key;
+		if (i < rowCount)
+		{
+			uint64_t hash;
+			const char *row = keys->rows.data + i * sizeof(hash);
+			memcpy(&hash, row, sizeof(hash)); /* IGNORE-BANNED */
+			key = (DispatchMapKey) {
+				hash, false
+			};
+		}
+		else
+		{
+			DispatchTableKey table;
+			const char *data = keys->tables.data + (i - rowCount) * sizeof(table);
+			memcpy(&table, data, sizeof(table)); /* IGNORE-BANNED */
+			key = (DispatchMapKey) {
+				table.oid, true
+			};
+		}
+
+		DispatchMapEntry *entry = dispatch_map_entry(map, key);
+		if (entry == NULL)
+		{
+			continue;
+		}
+		const DispatchWriter *writer = &entry->writer;
+		if (writer->worker >= workerCount ||
+			writer->seq >= txn->seq || writer->endLSN >= txn->endLSN)
+		{
+			valid = false;
+			break;
+		}
+		if (writer->endLSN > workers[writer->worker].progress)
+		{
+			deps[depCount++] = writer;
+		}
+	}
+
+	size_t votes[MAX_WAL_WORKERS] = { 0 };
+	uint64_t waitLSN[MAX_WAL_WORKERS] = { 0 };
+	if (valid && depCount > 0)
+	{
+		if (depCount > 1)
+		{
+			qsort(deps, depCount, sizeof(*deps), dispatch_writer_compare); /* IGNORE-BANNED */
+		}
+
+		/* A transaction that wrote several matching keys gets one vote. */
+		for (size_t i = 0; i < depCount; i++)
+		{
+			const DispatchWriter *writer = deps[i];
+			if (i == 0 || writer->seq != deps[i - 1]->seq)
+			{
+				votes[writer->worker]++;
+				waitLSN[writer->worker] = Max(waitLSN[writer->worker], writer->endLSN);
+			}
+		}
+	}
+
+	if (deps != inlineDeps)
+	{
+		free(deps);
+	}
+	if (!valid)
+	{
+		return false;
+	}
+
+	*assignment = (DispatchAssignment) {
+		0
+	};
+	if (depCount == 0)
+	{
+		assignment->worker = dispatch_least_loaded(map, workers, workerCount);
+		return true;
+	}
+
+	for (unsigned int worker = 1; worker < workerCount; worker++)
+	{
+		if (votes[worker] > votes[assignment->worker])
+		{
+			assignment->worker = worker;
+		}
+	}
+
+	for (unsigned int worker = 0; worker < workerCount; worker++)
+	{
+		if (worker != assignment->worker && waitLSN[worker] != 0)
+		{
+			assignment->waits[assignment->waitCount++] =
+				(DispatchWait) {
+				worker, waitLSN[worker]
+			};
+		}
+	}
+
+	return true;
+}
+
+
+bool
+dispatch_budget_open(const DispatchMap *map, const FollowWorkerProgress *workers,
+					 unsigned int workerCount, int groupMaxTxns, int groupMaxRows)
+{
+	if (workerCount == 0 || workerCount > MAX_WAL_WORKERS ||
+		groupMaxTxns <= 0 || groupMaxRows <= 0)
+	{
+		return false;
+	}
+
+	uint64_t txnLimit = 4ULL * workerCount * groupMaxTxns;
+	uint64_t rowLimit = 4ULL * workerCount * groupMaxRows;
+	uint64_t txns = 0;
+	uint64_t rows = 0;
+
+	for (unsigned int worker = 0; worker < workerCount; worker++)
+	{
+		for (const DispatchTxn *txn = map->workers[worker].head;
+			 txn != NULL; txn = txn->next)
+		{
+			if (txn->endLSN <= workers[worker].progress ||
+				(txn->changes > (uint64_t) groupMaxRows &&
+				 txn->seq == workers[worker].sendingSeq))
+			{
+				continue;
+			}
+			if (++txns >= txnLimit || txn->changes >= rowLimit - rows)
+			{
+				return false;
+			}
+			rows += txn->changes;
+		}
+	}
+
+	return true;
+}
