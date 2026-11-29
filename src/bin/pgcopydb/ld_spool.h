@@ -15,6 +15,8 @@
 #include "postgres_fe.h"
 #include "pqexpbuffer.h"
 
+#include "defaults.h"
+
 #define SPOOL_MAGIC 0x50474353  /* "PGCS" */
 #define SPOOL_FORMAT_VERSION 2
 
@@ -102,6 +104,34 @@ typedef struct SpoolIndexRecord
 	uint64_t commitTime;        /* from COMMIT, a TimestampTz */
 	uint64_t relationLogEnd;    /* length of the relation log that the flush synced */
 } SpoolIndexRecord;
+
+/*
+ * An assignment starts with seq (offset 0), endLSN (8), worker (16), barrier
+ * flag (17), wait count (18), and a CRC-32C of that prefix (19). Each wait is
+ * a one-byte worker and an eight-byte endLSN. The last four bytes are the
+ * CRC-32C of the full record up to that point.
+ */
+#define SPOOL_ASSIGNMENT_HEADER_SIZE 23
+#define SPOOL_ASSIGNMENT_WAIT_SIZE 9
+#define SPOOL_ASSIGNMENT_RECORD_MAX \
+	(SPOOL_ASSIGNMENT_HEADER_SIZE + (MAX_WAL_WORKERS - 1) * SPOOL_ASSIGNMENT_WAIT_SIZE + \
+	 4)
+
+typedef struct SpoolAssignmentWait
+{
+	uint64_t endLSN;
+	unsigned int worker;
+} SpoolAssignmentWait;
+
+typedef struct SpoolAssignmentRecord
+{
+	uint64_t seq;
+	uint64_t endLSN;
+	unsigned int worker;
+	bool barrier;
+	unsigned int waitCount;
+	SpoolAssignmentWait waits[MAX_WAL_WORKERS - 1];
+} SpoolAssignmentRecord;
 
 /*
  * A relation log record: the position seq (offset 0) and changes (8), the
@@ -250,9 +280,16 @@ bool spool_segment_create(SpoolSegment *segment, const char *dirname,
 						  const SpoolHeader *header);
 bool spool_append(SpoolSegment *segment, const char *message, uint32_t length);
 bool spool_sync(SpoolSegment *segment);
+bool spool_write(SpoolSegment *segment, const char *buf, size_t length);
+bool spool_pread(int fd, const char *path, char *buf, uint64_t length,
+				 uint64_t offset, uint64_t *done);
 
 void spool_index_encode(const SpoolIndexRecord *record, char *buf);
 bool spool_index_decode(const char *buf, uint64_t size, SpoolIndexRecord *record);
+
+size_t spool_assignment_encode(const SpoolAssignmentRecord *record, char *buf);
+SpoolFrameStatus spool_assignment_decode(const char *buf, size_t size,
+										 SpoolAssignmentRecord *record, size_t *used);
 
 bool spool_writer_create(SpoolWriter *writer, const char *dirname,
 						 const SpoolHeader *header, uint64_t maxSegmentSize);

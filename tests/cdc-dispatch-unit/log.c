@@ -1,0 +1,564 @@
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include "env_utils.h"
+#include "file_utils.h"
+#include "ld_dispatch.h"
+#include "ld_pgoutput.h"
+
+#define LOG_FIRST_SEGMENT "0000000000000001.asg"
+
+
+static void
+check(bool ok, const char *what)
+{
+	if (!ok)
+	{
+		printf("FAIL: %s\n", what);
+		exit(1);
+	}
+}
+
+
+static uint64_t
+end_lsn(uint64_t seq)
+{
+	return 2 * seq + 1;
+}
+
+
+static void
+spool_fixture(const char *dirname, unsigned int count, bool conflict)
+{
+	SpoolWriter spool = { 0 };
+	check(spool_writer_open(&spool, dirname, 7, 1, 0, 0, 0), "open dispatch spool");
+
+	char relation[] =
+		"w\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0"
+		"R\0\0\0\7" "dispatch_log\0" "fixture\0" "d\0\1\1"
+												 "id\0\0\0\0\31\377\377\377\377";
+
+	for (unsigned int seq = 1; seq <= count; seq++)
+	{
+		uint64_t end = end_lsn(seq);
+		char begin[46] = {
+			'w', [25] = 'B', [32] = (end - 1) >> 8, [33] = end - 1,
+			[44] = seq >> 8, [45] = seq
+		};
+		char change[] = {
+			'w', [25] = seq <= 2 ? 'I' : 'U', 0, 0, 0, 7,
+			'N', 0, 1, 't', 0, 0, 0, 1, seq == 2 ? 'b' : 'a'
+		};
+		char commit[51] = {
+			'w', [7] = end >> 8, [8] = end, [25] = 'C',
+			[33] = (end - 1) >> 8, [34] = end - 1, [41] = end >> 8, [42] = end
+		};
+
+		check(spool_writer_message(&spool, begin, sizeof(begin)) &&
+			  (seq != 1 || spool_writer_message(&spool, relation, sizeof(relation) -
+												1)) &&
+			  spool_writer_message(&spool, change, sizeof(change)), "write fixture WAL");
+		if (conflict && seq == 3)
+		{
+			change[sizeof(change) - 1] = 'b';
+			check(spool_writer_message(&spool, change, sizeof(change)),
+				  "write the change that crosses workers");
+		}
+		check(spool_writer_message(&spool, commit, sizeof(commit)), "commit fixture WAL");
+	}
+
+	check(spool_writer_flush(&spool), "sync dispatch spool");
+	spool_writer_close(&spool);
+}
+
+
+static DispatchRunOptions
+open_fixture(char *dirname, DatabaseCatalog *catalog, PGSQL *target,
+			 unsigned int count, bool conflict)
+{
+	check(mkdtemp(dirname) != NULL, "create dispatch fixture directory");
+	spool_fixture(dirname, count, conflict);
+	catalog->type = DATABASE_CATALOG_TYPE_SOURCE;
+	sformat(catalog->dbfile, sizeof(catalog->dbfile), "%s/source.db", dirname);
+	check(catalog_init(catalog), "open dispatch fixture catalog");
+
+	FollowShared *shared = shared_create();
+	check(shared != NULL, "create dispatcher shared area");
+	return (DispatchRunOptions) {
+			   .dirname = dirname, .shared = shared, .catalog = catalog, .target = target,
+			   .workerCount = 2, .groupMaxTxns = 100, .groupMaxRows = 10000,
+			   .barrierRows = 100000
+	};
+}
+
+
+static void
+close_fixture(DispatchRunOptions *options)
+{
+	check(shared_destroy(options->shared) && catalog_close(options->catalog),
+		  "close dispatch fixture");
+	(void) semaphore_finish(&options->catalog->sema);
+	check(rmtree(options->dirname, true), "remove dispatch fixture directory");
+}
+
+
+typedef struct BatchSync
+{
+	const DispatchRunOptions *options;
+	uint64_t stopAt;
+	uint64_t synced;
+	uint64_t beforeSync;
+	uint64_t ends[512];
+	size_t files;
+	size_t directories;
+	bool failDirectory;
+} BatchSync;
+
+
+static bool
+batch_sync(const char *path, int fd, void *arg)
+{
+	BatchSync *sync = arg;
+	const DispatchRunOptions *options = sync->options;
+	uint64_t published = shared_load(&options->shared->assignedSeq);
+
+	if (streq(path, options->dirname))
+	{
+		check(sync->files == 1 && sync->directories == 0 &&
+			  published == sync->beforeSync,
+			  "sync the new directory entry before publishing");
+		sync->directories++;
+		if (sync->failDirectory)
+		{
+			errno = EIO;
+			return false;
+		}
+		return fsync(fd) == 0;
+	}
+
+	check(published == sync->synced, "assignment batch is unpublished at file sync");
+	struct stat st = { 0 };
+	check(fstat(fd, &st) == 0 && st.st_size > 0, "write assignments before file sync");
+
+	DispatchLogReader reader = { 0 };
+	SpoolAssignmentRecord record = { 0 };
+	bool found = true;
+	check(dispatch_log_open(&reader, options->dirname, 1), "open a live assignment file");
+	for (uint64_t i = 1; i <= published; i++)
+	{
+		check(dispatch_log_next(&reader, published, &record, &found) && found &&
+			  record.seq == i,
+			  "read the published assignment prefix");
+	}
+	check(dispatch_log_next(&reader, published, &record, &found) && !found,
+		  "the live reader stops before an unpublished assignment");
+	uint64_t seq = published;
+	while (reader.offset < (uint64_t) st.st_size)
+	{
+		check(dispatch_log_next(&reader, UINT64_MAX, &record, &found) && found &&
+			  record.seq == ++seq, "the reader resumes at the same sequence");
+	}
+	dispatch_log_close(&reader);
+
+	check(seq > sync->synced && sync->files < sizeof(sync->ends) / sizeof(sync->ends[0]),
+		  "each assignment batch sync adds records");
+	sync->beforeSync = published;
+	sync->synced = seq;
+	sync->ends[sync->files++] = seq;
+	if (seq >= sync->stopAt)
+	{
+		shared_store(&options->shared->stop, 1);
+	}
+	return fsync(fd) == 0;
+}
+
+
+static void
+test_batches(PGSQL *target, bool failDirectory)
+{
+	char dirname[] = "/tmp/dispatch-batches-XXXXXX";
+	DatabaseCatalog catalog = { 0 };
+	DispatchRunOptions options = open_fixture(dirname, &catalog, target, 260, true);
+	BatchSync sync = {
+		.options = &options, .stopAt = 259, .failDirectory = failDirectory
+	};
+	options.sync = batch_sync;
+	options.syncContext = &sync;
+	shared_store(&options.shared->durableSeq, 259);
+
+	if (failDirectory)
+	{
+		check(!dispatch_run(&options) && sync.directories == 1 &&
+			  shared_load(&options.shared->assignedSeq) == 0,
+			  "a failed directory sync leaves the assignment unpublished");
+	}
+	else
+	{
+		check(dispatch_run(&options), "run the dispatcher on durable index records");
+		check(sync.files >= 2 && sync.ends[0] == 1 && sync.ends[1] == 2,
+			  "an idle worker's first assignment ends the batch");
+		check(sync.files >= 3 && sync.ends[2] == 258, "256 records end the batch");
+		check(sync.files == 4 && sync.ends[3] == 259 &&
+			  shared_load(&options.shared->assignedSeq) == 259,
+			  "the end of the durable index flushes the last batch");
+		check(sync.directories == 1, "sync the assignment directory once on creation");
+
+		DispatchLogReader reader = { 0 };
+		SpoolAssignmentRecord assignment = { 0 };
+		check(dispatch_log_open(&reader, dirname, 1),
+			  "open the published assignment log");
+		for (uint64_t seq = 1; seq <= 259; seq++)
+		{
+			bool found = false;
+			check(dispatch_log_next(&reader, 259, &assignment, &found) && found &&
+				  assignment.seq == seq && assignment.endLSN == end_lsn(seq) &&
+				  assignment.worker == (seq == 2 ? 1 : 0) &&
+				  assignment.waitCount == (seq == 3 ? 1 : 0) && !assignment.barrier,
+				  "the dispatcher logs affinity decisions in source commit order");
+			if (seq == 3)
+			{
+				check(assignment.waits[0].worker == 1 && assignment.waits[0].endLSN ==
+					  end_lsn(2),
+					  "the assignment log preserves the cross-worker wait");
+			}
+		}
+		dispatch_log_close(&reader);
+	}
+	close_fixture(&options);
+}
+
+
+typedef struct RecoverySync
+{
+	const DispatchRunOptions *options;
+	long expectedSize;
+	size_t appendSize;
+	size_t files;
+	size_t directories;
+	bool failFile;
+} RecoverySync;
+
+
+static bool
+recovery_sync(const char *path, int fd, void *arg)
+{
+	RecoverySync *sync = arg;
+	bool directory = streq(path, sync->options->dirname);
+	bool append = sync->appendSize > 0 && sync->files == 1 && !directory;
+	check(shared_load(&sync->options->shared->assignedSeq) == (append ? 2 : 0),
+		  "startup tail stays unpublished until its assignment file is synced");
+
+	if (directory)
+	{
+		sync->directories++;
+	}
+	else
+	{
+		struct stat st = { 0 };
+		long size = sync->expectedSize + (append ? sync->appendSize : 0);
+		check(fstat(fd, &st) == 0 && st.st_size == size,
+			  "startup sync covers exactly the surviving prefix");
+		sync->files++;
+		if (sync->failFile)
+		{
+			errno = EIO;
+			return false;
+		}
+	}
+	if (append)
+	{
+		shared_store(&sync->options->shared->stop, 1);
+	}
+	return fsync(fd) == 0;
+}
+
+
+static void
+test_recovery(PGSQL *target)
+{
+	char dirname[] = "/tmp/dispatch-recovery-XXXXXX";
+	DatabaseCatalog catalog = { 0 };
+	DispatchRunOptions options = open_fixture(dirname, &catalog, target, 3, false);
+	char path[MAXPGPATH];
+	sformat(path, sizeof(path), "%s/%s", dirname, LOG_FIRST_SEGMENT);
+	shared_store(&options.shared->durableSeq, 2);
+	shared_store(&options.shared->stop, 1);
+
+	char bytes[2 * SPOOL_ASSIGNMENT_RECORD_MAX];
+	SpoolAssignmentRecord first = { .seq = 1, .endLSN = end_lsn(1), .worker = 1 };
+	SpoolAssignmentRecord last = {
+		.seq = 2, .endLSN = end_lsn(2), .waitCount = 1,
+		.waits = {
+			{ .worker = 1, .endLSN = end_lsn(1) }
+		}
+	};
+	size_t prefix = spool_assignment_encode(&first, bytes);
+	size_t tail = spool_assignment_encode(&last, bytes + prefix);
+	check(prefix > 0 && tail > 0, "encode the immutable recovery fixture");
+
+	for (size_t cut = 0; cut <= tail; cut++)
+	{
+		uint64_t lastSeq = cut == tail ? 2 : 1;
+		size_t valid = cut == tail ? prefix + tail : prefix;
+		RecoverySync sync = { .options = &options, .expectedSize = valid };
+		options.sync = recovery_sync;
+		options.syncContext = &sync;
+		shared_store(&options.shared->assignedSeq, 0);
+
+		check(write_file(bytes, prefix + cut, path),
+			  "write a cut of the final assignment");
+		check(dispatch_run(&options), "recover an assignment log at startup");
+		check(sync.files == 1 && sync.directories == 1 &&
+			  shared_load(&options.shared->assignedSeq) == lastSeq,
+			  "startup syncs the existing tail before publishing it");
+		char *surviving = NULL;
+		long size = 0;
+		check(read_file(path, &surviving, &size) && size == valid &&
+			  memcmp(bytes, surviving, valid) == 0,
+			  "startup truncates only the torn tail and preserves every valid byte");
+		free(surviving);
+
+		DispatchLogReader reader = { 0 };
+		SpoolAssignmentRecord record = { 0 };
+		bool found = false;
+		check(dispatch_log_open(&reader, dirname, 1) &&
+			  dispatch_log_next(&reader, lastSeq, &record, &found) && found &&
+			  record.seq == 1 && record.worker == first.worker && record.waitCount == 0,
+			  "recovery keeps the original first worker");
+		check(dispatch_log_next(&reader, lastSeq, &record, &found) &&
+			  (lastSeq == 1 ? !found : found && record.seq == 2 && record.worker ==
+			   last.worker &&
+			   record.waitCount == 1 && record.waits[0].worker == first.worker &&
+			   record.waits[0].endLSN == first.endLSN),
+			  "recovery returns only the original complete assignments");
+		dispatch_log_close(&reader);
+	}
+
+	RecoverySync sync = {
+		.options = &options, .expectedSize = prefix + tail, .failFile = true
+	};
+	options.syncContext = &sync;
+	shared_store(&options.shared->assignedSeq, 0);
+	check(!dispatch_run(&options) && sync.files == 1 && sync.directories == 0 &&
+		  shared_load(&options.shared->assignedSeq) == 0,
+		  "a failed startup file sync leaves the assignment unpublished");
+
+	sync = (RecoverySync) {
+		.options = &options, .expectedSize = prefix + tail,
+		.appendSize = prefix
+	};
+	check(shared_publish(&options.shared->workers[first.worker], first.endLSN) &&
+		  shared_publish(&options.shared->workers[last.worker], last.endLSN),
+		  "workers finish the recovered assignments");
+	shared_store(&options.shared->durableSeq, 3);
+	shared_store(&options.shared->stop, 0);
+	check(dispatch_run(&options) && sync.files == 2 && sync.directories == 1 &&
+		  shared_load(&options.shared->assignedSeq) == 3,
+		  "restart appends only the next assignment");
+	char *contents = NULL;
+	long size = 0;
+	check(read_file(path, &contents, &size) && size == 2 * prefix + tail &&
+		  memcmp(bytes, contents, prefix + tail) == 0,
+		  "new assignments leave the recovered assignments byte-for-byte intact");
+	free(contents);
+
+	first.waitCount = 1;
+	first.waits[0] = (SpoolAssignmentWait) {
+		.worker = 0, .endLSN = first.endLSN - 1
+	};
+	size_t impossible = spool_assignment_encode(&first, bytes);
+	check(impossible > 0 && write_file(bytes, impossible, path),
+		  "write an impossible but checksummed recovered wait");
+	sync = (RecoverySync) {
+		.options = &options, .expectedSize = impossible
+	};
+	shared_store(&options.shared->assignedSeq, 0);
+	check(!dispatch_run(&options) && sync.files == 0 &&
+		  shared_load(&options.shared->assignedSeq) == 0,
+		  "recovery refuses a wait with no earlier assignment on that worker");
+
+	first.waitCount = 0;
+	check(spool_assignment_encode(&first, bytes) == prefix &&
+		  spool_assignment_encode(&last, bytes + prefix) == tail &&
+		  write_file(bytes, prefix + tail, path), "restore valid assignments");
+	sync = (RecoverySync) {
+		.options = &options, .expectedSize = prefix + tail
+	};
+	check(pgsql_execute(target, "savepoint dispatch_facts") &&
+		  pgsql_execute(target,
+						"create unique index on dispatch_log.fixture (lower(id))"),
+		  "change the target relation's stored class");
+	check(!dispatch_run(&options) && sync.files == 0 &&
+		  shared_load(&options.shared->assignedSeq) == 0,
+		  "startup refuses changed target facts before syncing or publishing assignments");
+	check(pgsql_execute(target, "rollback to savepoint dispatch_facts"),
+		  "restore the keyed target fixture");
+	close_fixture(&options);
+}
+
+
+typedef enum IndexCase
+{
+	INDEX_GAP, INDEX_BACKWARD, INDEX_TORN, INDEX_WATERMARK, INDEX_CUT
+} IndexCase;
+
+
+typedef struct IndexSync
+{
+	const DispatchRunOptions *options;
+	unsigned int files;
+	unsigned int stopAfter;
+} IndexSync;
+
+
+static bool
+index_sync(const char *path, int fd, void *arg)
+{
+	IndexSync *sync = arg;
+	if (!streq(path, sync->options->dirname) && ++sync->files == sync->stopAfter)
+	{
+		shared_store(&sync->options->shared->stop, 1);
+	}
+	return fsync(fd) == 0;
+}
+
+
+static void
+damage_index(const char *dirname, IndexCase scenario)
+{
+	char path[MAXPGPATH];
+	char *bytes = NULL;
+	long size = 0;
+	const size_t width = SPOOL_INDEX_RECORD_SIZE;
+	sformat(path, sizeof(path), "%s/0000000000000001.idx", dirname);
+	check(read_file(path, &bytes, &size) && size == 3 * width, "read fixture index");
+
+	if (scenario == INDEX_GAP)
+	{
+		memcpy(bytes + width, bytes + 2 * width, width);
+		size -= width;
+	}
+	else if (scenario == INDEX_BACKWARD)
+	{
+		SpoolIndexRecord record = { 0 };
+		check(spool_index_decode(bytes + width, width, &record),
+			  "read the original second index record");
+		record.endLSN = end_lsn(1) - 1;
+		record.finalLSN = record.endLSN - 1;
+		spool_index_encode(&record, bytes + width);
+	}
+	else
+	{
+		size--;
+	}
+	check(write_file(bytes, size, path), "write fixture index damage");
+	free(bytes);
+}
+
+
+static void
+test_index(PGSQL *target, IndexCase scenario)
+{
+	char dirname[] = "/tmp/dispatch-index-XXXXXX";
+	DatabaseCatalog catalog = { 0 };
+	unsigned int count = scenario == INDEX_CUT ? 5 : 3;
+	DispatchRunOptions options = open_fixture(dirname, &catalog, target, count, false);
+	IndexSync sync = { .options = &options };
+	options.sync = index_sync;
+	options.syncContext = &sync;
+	shared_store(&options.shared->durableSeq, count);
+
+	if (scenario == INDEX_WATERMARK)
+	{
+		shared_store(&options.shared->lowWaterMark, end_lsn(2));
+		sync.stopAfter = 1;
+	}
+	else if (scenario == INDEX_CUT)
+	{
+		shared_store(&options.shared->cut, end_lsn(3));
+		sync.stopAfter = 3;
+	}
+	else
+	{
+		damage_index(dirname, scenario);
+		sync.stopAfter = scenario == INDEX_TORN ? 0 : 2;
+	}
+
+	bool ok = dispatch_run(&options);
+	uint64_t published = shared_load(&options.shared->assignedSeq);
+	switch (scenario)
+	{
+		case INDEX_GAP:
+		{
+			check(!ok && published <= 1, "a gap in the durable index blocks publication");
+			break;
+		}
+
+		case INDEX_BACKWARD:
+		{
+			check(!ok && published <= 1, "a backward commit end blocks publication");
+			break;
+		}
+
+		case INDEX_TORN:
+		{
+			check(!ok && published <= 2,
+				  "a torn published index record fails the dispatcher");
+			break;
+		}
+
+		case INDEX_WATERMARK:
+		{
+			DispatchLogReader reader = { 0 };
+			SpoolAssignmentRecord record = { 0 };
+			bool found = false;
+			check(ok && published == 3 &&
+				  dispatch_log_open(&reader, dirname, 1) &&
+				  dispatch_log_next(&reader, published, &record, &found) &&
+				  found && record.seq == 3 && record.endLSN == end_lsn(3),
+				  "the dispatcher skips the index prefix at or below the watermark");
+			dispatch_log_close(&reader);
+			break;
+		}
+
+		case INDEX_CUT:
+		{
+			check(ok && published == 3 && sync.files == 3,
+				  "the dispatcher flushes through the cut and leaves later records unpublished");
+			break;
+		}
+	}
+	close_fixture(&options);
+}
+
+
+int
+main(int argc, char **argv)
+{
+	init_ps_buffer(argc, argv);
+	alarm(30);
+	PGSQL target = { 0 };
+	char *uri = NULL;
+	check(get_env_dup(PGCOPYDB_TARGET_PGURI, &uri) &&
+		  pgsql_init(&target, uri, PGSQL_CONN_TARGET) && pgsql_begin(&target) &&
+		  pgsql_execute(&target, "create schema dispatch_log") &&
+		  pgsql_execute(&target,
+						"create table dispatch_log.fixture (id text primary key)"),
+		  "create the keyed target fixture");
+
+	test_batches(&target, false);
+	test_batches(&target, true);
+	test_recovery(&target);
+	test_index(&target, INDEX_GAP);
+	test_index(&target, INDEX_BACKWARD);
+	test_index(&target, INDEX_TORN);
+	test_index(&target, INDEX_WATERMARK);
+	test_index(&target, INDEX_CUT);
+	check(pgsql_rollback(&target), "roll back the dispatcher target fixtures");
+	free(uri);
+	puts("PASS: log");
+	return 0;
+}

@@ -1,8 +1,17 @@
+#include <dirent.h>
+#include <fcntl.h>
+#include <sys/resource.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
 #include "postgres.h"
 #include "postgres_fe.h"
 
 #include "ld_dispatch.h"
+#include "ld_stream.h"
 #include "log.h"
+#include "signals.h"
+#include "string_utils.h"
 
 typedef struct DispatchMapEntry
 {
@@ -416,4 +425,970 @@ dispatch_budget_open(const DispatchMap *map, const FollowWorkerProgress *workers
 	}
 
 	return true;
+}
+
+
+static bool
+dispatch_path(char *path, const char *dirname, uint64_t segment, const char *suffix)
+{
+	if (sformat(path, MAXPGPATH, "%s/%016" PRIX64 "%s",
+				dirname, segment, suffix) >= MAXPGPATH)
+	{
+		log_error("Assignment log file name in \"%s\" is too long", dirname);
+		return false;
+	}
+	return true;
+}
+
+
+/* Read only the bytes of the requested record, even while an append is in flight. */
+static bool
+dispatch_read_record(const DispatchLogReader *reader, SpoolAssignmentRecord *record,
+					 SpoolFrameStatus *status, uint64_t *readSize, size_t *recordSize)
+{
+	char bytes[SPOOL_ASSIGNMENT_RECORD_MAX];
+	if (!spool_pread(reader->fd, reader->filename, bytes, SPOOL_ASSIGNMENT_HEADER_SIZE,
+					 reader->offset, readSize))
+	{
+		return false;
+	}
+
+	*status = spool_assignment_decode(bytes, *readSize, record, recordSize);
+	if (*status != SPOOL_FRAME_SHORT || *recordSize == 0)
+	{
+		return true;
+	}
+
+	uint64_t rest;
+	if (!spool_pread(reader->fd, reader->filename, bytes + *readSize,
+					 *recordSize - *readSize, reader->offset + *readSize, &rest))
+	{
+		return false;
+	}
+	*readSize += rest;
+	*status = spool_assignment_decode(bytes, *readSize, record, recordSize);
+
+	return true;
+}
+
+
+bool
+dispatch_log_open(DispatchLogReader *reader, const char *dirname, uint64_t segment)
+{
+	*reader = (DispatchLogReader) {
+		.fd = -1, .nextSeq = segment
+	};
+	return segment > 0 && dispatch_path(reader->filename, dirname, segment, ".asg");
+}
+
+
+void
+dispatch_log_close(DispatchLogReader *reader)
+{
+	if (reader->fd >= 0)
+	{
+		(void) close(reader->fd);
+		reader->fd = -1;
+	}
+}
+
+
+bool
+dispatch_log_next(DispatchLogReader *reader, uint64_t publishedSeq,
+				  SpoolAssignmentRecord *record, bool *found)
+{
+	*found = false;
+	if (reader->nextSeq > publishedSeq)
+	{
+		return true;
+	}
+
+	if (reader->fd < 0)
+	{
+		reader->fd = open(reader->filename, O_RDONLY);
+		if (reader->fd < 0)
+		{
+			if (errno == ENOENT)
+			{
+				return true;
+			}
+			log_error("Failed to open assignment log \"%s\": %m", reader->filename);
+			return false;
+		}
+	}
+
+	SpoolAssignmentRecord next;
+	SpoolFrameStatus status;
+	uint64_t readSize;
+	size_t recordSize;
+	if (!dispatch_read_record(reader, &next, &status, &readSize, &recordSize))
+	{
+		return false;
+	}
+	if (readSize == 0)
+	{
+		return true;
+	}
+	if (status != SPOOL_FRAME_OK ||
+		(reader->offset == 0 ? next.seq < reader->nextSeq : next.seq != reader->nextSeq))
+	{
+		log_error("Invalid published assignment in \"%s\" at offset %" PRIu64,
+				  reader->filename, reader->offset);
+		return false;
+	}
+	if (next.seq <= publishedSeq)
+	{
+		reader->offset += recordSize;
+		reader->nextSeq = next.seq + 1;
+		*record = next;
+		*found = true;
+	}
+	return true;
+}
+
+
+static bool
+dispatch_sync(const DispatchRunOptions *options, int fd, const char *path,
+			  bool directory, uint64_t length)
+{
+	bool synced = options->sync == NULL ? fsync(fd) == 0 :
+				  options->sync(path, fd, options->syncContext);
+	if (!synced)
+	{
+		log_error("Failed to sync assignment log %s \"%s\": %m",
+				  directory ? "directory" : "file", path);
+		return false;
+	}
+
+	if (directory)
+	{
+		log_debug("Synced spool directory \"%s\"", path);
+	}
+	else
+	{
+		log_debug("Synced spool file \"%s\" at %" PRIu64 " bytes", path, length);
+	}
+	return true;
+}
+
+
+static bool
+dispatch_sync_directory(const DispatchRunOptions *options)
+{
+	int fd = open(options->dirname, O_RDONLY | O_DIRECTORY);
+	if (fd < 0)
+	{
+		log_error("Failed to open assignment log directory \"%s\": %m", options->dirname);
+		return false;
+	}
+	bool synced = dispatch_sync(options, fd, options->dirname, true, 0);
+	(void) close(fd);
+	return synced;
+}
+
+
+typedef struct DispatchRecovery
+{
+	uint64_t firstSeq;
+	uint64_t lastSeq;
+	uint64_t lastLSN;
+	uint64_t workerEnd[MAX_WAL_WORKERS];
+} DispatchRecovery;
+
+
+static bool
+dispatch_read_index(int fd, const char *path, uint64_t segment, uint64_t seq,
+					SpoolIndexRecord *record)
+{
+	char bytes[SPOOL_INDEX_RECORD_SIZE];
+	uint64_t readSize;
+	if (seq < segment || seq - segment > INT64_MAX / sizeof(bytes) ||
+		!spool_pread(fd, path, bytes, sizeof(bytes), (seq - segment) * sizeof(bytes),
+					 &readSize))
+	{
+		return false;
+	}
+	if (!spool_index_decode(bytes, readSize, record) || record->seq != seq)
+	{
+		log_error("Missing index record %" PRIu64 " in \"%s\" for assignment log", seq,
+				  path);
+		return false;
+	}
+	return true;
+}
+
+
+static bool
+dispatch_recover_records(const DispatchRunOptions *options, uint64_t segment,
+						 DispatchLogReader *reader, int indexFd, const char *indexPath,
+						 DispatchRecovery *recovery, bool *torn)
+{
+	uint64_t watermark = shared_load(&options->shared->lowWaterMark);
+	*torn = false;
+	for (;;)
+	{
+		SpoolAssignmentRecord record;
+		SpoolFrameStatus status;
+		uint64_t readSize;
+		size_t recordSize;
+		if (!dispatch_read_record(reader, &record, &status, &readSize, &recordSize))
+		{
+			return false;
+		}
+		if (status == SPOOL_FRAME_SHORT)
+		{
+			*torn = readSize > 0;
+			return true;
+		}
+
+		SpoolIndexRecord index;
+		if (status != SPOOL_FRAME_OK ||
+			record.worker >= options->workerCount ||
+			record.endLSN <= recovery->lastLSN ||
+			record.seq < segment ||
+			(recovery->lastSeq > 0 && record.seq != recovery->lastSeq + 1) ||
+			!dispatch_read_index(indexFd, indexPath, segment, record.seq, &index) ||
+			record.endLSN != index.endLSN)
+		{
+			break;
+		}
+		if (reader->offset == 0 && record.seq > segment &&
+			(!dispatch_read_index(indexFd, indexPath, segment, record.seq - 1, &index) ||
+			 index.endLSN > watermark))
+		{
+			break;
+		}
+		for (unsigned int i = 0; i < record.waitCount; i++)
+		{
+			const SpoolAssignmentWait *wait = &record.waits[i];
+			if (wait->worker >= options->workerCount ||
+				wait->endLSN > Max(watermark, recovery->workerEnd[wait->worker]))
+			{
+				log_error("Invalid wait in assignment %" PRIu64, record.seq);
+				return false;
+			}
+		}
+		if (recovery->firstSeq == 0)
+		{
+			recovery->firstSeq = record.seq;
+		}
+		recovery->lastSeq = record.seq;
+		recovery->lastLSN = record.endLSN;
+		recovery->workerEnd[record.worker] = record.endLSN;
+		reader->offset += recordSize;
+	}
+
+	log_error("Invalid assignment in \"%s\" at offset %" PRIu64,
+			  reader->filename, reader->offset);
+	return false;
+}
+
+
+static bool
+dispatch_recover_file(const DispatchRunOptions *options, uint64_t segment,
+					  bool lastFile, DispatchRecovery *recovery)
+{
+	DispatchLogReader reader;
+	char indexPath[MAXPGPATH];
+	if (!dispatch_log_open(&reader, options->dirname, segment) ||
+		!dispatch_path(indexPath, options->dirname, segment, ".idx"))
+	{
+		return false;
+	}
+
+	reader.fd = open(reader.filename, O_RDWR);
+	int indexFd = open(indexPath, O_RDONLY);
+	if (reader.fd < 0 || indexFd < 0)
+	{
+		log_error("Failed to open assignment log \"%s\" or its index: %m",
+				  reader.filename);
+		dispatch_log_close(&reader);
+		if (indexFd >= 0)
+		{
+			(void) close(indexFd);
+		}
+		return false;
+	}
+
+	bool torn;
+	bool ok = dispatch_recover_records(options, segment, &reader, indexFd, indexPath,
+									   recovery, &torn);
+	if (ok && torn && !lastFile)
+	{
+		log_error("Incomplete assignment before a later file in \"%s\"", reader.filename);
+		ok = false;
+	}
+	if (ok && torn && ftruncate(reader.fd, (off_t) reader.offset) != 0)
+	{
+		log_error("Failed to truncate assignment log \"%s\": %m", reader.filename);
+		ok = false;
+	}
+	if (ok)
+	{
+		ok = dispatch_sync(options, reader.fd, reader.filename, false, reader.offset);
+	}
+	(void) close(indexFd);
+	dispatch_log_close(&reader);
+	return ok;
+}
+
+
+static int
+dispatch_log_file(const struct dirent *entry)
+{
+	const char *name = entry->d_name;
+	return strlen(name) == 20 && strcmp(name + 16, ".asg") == 0 &&
+		   strspn(name, "0123456789ABCDEF") == 16;
+}
+
+
+static int
+dispatch_file_order(const struct dirent **a, const struct dirent **b)
+{
+	return strcmp((*a)->d_name, (*b)->d_name);
+}
+
+
+static bool
+dispatch_recover(const DispatchRunOptions *options, DispatchRecovery *recovery)
+{
+	struct dirent **files;
+	int count = scandir(options->dirname, &files, dispatch_log_file, dispatch_file_order);
+	if (count < 0)
+	{
+		log_error("Failed to scan assignment log directory \"%s\": %m", options->dirname);
+		return false;
+	}
+
+	/* scandir uses libc allocation, so bypass pgcopydb's GC_free macro. */
+	bool ok = true;
+	for (int i = 0; i < count; i++)
+	{
+		uint64_t segment = strtoull(files[i]->d_name, NULL, 16);
+		if (ok)
+		{
+			ok = dispatch_recover_file(options, segment, i == count - 1, recovery);
+		}
+		(free) (files[i]);
+	}
+	(free) (files);
+
+	/* A file created before the previous process died may still lack a durable name. */
+	return ok && (count == 0 || dispatch_sync_directory(options));
+}
+
+
+#define DISPATCH_BATCH_MAX 256
+
+typedef enum
+{
+	DISPATCH_BUDGET,
+	DISPATCH_BARRIER,
+	DISPATCH_EMPTY,
+	DISPATCH_CUT,
+	DISPATCH_WAIT_COUNT
+} DispatchWaitReason;
+
+typedef struct DispatchRelation
+{
+	uint32_t oid;
+	uint64_t recordOffset;
+	RelationClass class;
+	bool stored;
+	uint64_t writers;
+	UT_hash_handle hh;
+} DispatchRelation;
+
+typedef struct DispatchState
+{
+	const DispatchRunOptions *options;
+	pid_t parent;
+	SpoolReader reader;
+	bool hasRecord;
+	StreamContext context;
+	DispatchMap map;
+	DispatchKeys keys;
+	DispatchKeyExtractor extractor;
+	DispatchRelation *relations;
+	FollowWorkerProgress workers[MAX_WAL_WORKERS];
+	uint64_t publishedSeq;
+	uint64_t watermark;
+	uint64_t indexedLSN;
+	SpoolSegment log;
+	bool fresh;
+	uint64_t segment;
+	uint64_t batchLast;
+	size_t batchSize;
+	unsigned int batchCount;
+	char batch[DISPATCH_BATCH_MAX * SPOOL_ASSIGNMENT_RECORD_MAX];
+	double waitSeconds[DISPATCH_WAIT_COUNT];
+	uint64_t syncCount;
+	double syncSeconds;
+	uint64_t directorySyncCount;
+	double directorySyncSeconds;
+} DispatchState;
+
+
+static bool
+dispatch_open_log(DispatchState *state, uint64_t segment)
+{
+	SpoolSegment *log = &state->log;
+	(void) close(log->fd);
+	*log = (SpoolSegment) {
+		.fd = -1
+	};
+	if (!dispatch_path(log->filename, state->options->dirname, segment, ".asg"))
+	{
+		return false;
+	}
+
+	log->fd = open(log->filename, O_WRONLY | O_APPEND | O_CREAT | O_EXCL, 0600);
+	state->fresh = log->fd >= 0;
+	if (!state->fresh && errno == EEXIST)
+	{
+		log->fd = open(log->filename, O_WRONLY | O_APPEND);
+	}
+	if (log->fd < 0)
+	{
+		log_error("Failed to open assignment log \"%s\": %m", log->filename);
+		return false;
+	}
+	if (!state->fresh)
+	{
+		struct stat st;
+		if (fstat(log->fd, &st) != 0)
+		{
+			log_error("Failed to stat assignment log \"%s\": %m", log->filename);
+			return false;
+		}
+		log->size = st.st_size;
+	}
+	state->segment = segment;
+	return true;
+}
+
+
+static double
+dispatch_elapsed(instr_time start)
+{
+	instr_time elapsed;
+	INSTR_TIME_SET_CURRENT(elapsed);
+	INSTR_TIME_SUBTRACT(elapsed, start);
+	return INSTR_TIME_GET_DOUBLE(elapsed);
+}
+
+
+static bool
+dispatch_flush(DispatchState *state)
+{
+	if (state->batchCount == 0)
+	{
+		return true;
+	}
+
+	SpoolSegment *log = &state->log;
+	const DispatchRunOptions *options = state->options;
+	if (!spool_write(log, state->batch, state->batchSize))
+	{
+		return false;
+	}
+
+	instr_time start;
+	INSTR_TIME_SET_CURRENT(start);
+	if (!dispatch_sync(options, log->fd, log->filename, false, log->size))
+	{
+		return false;
+	}
+	state->syncCount++;
+	state->syncSeconds += dispatch_elapsed(start);
+
+	if (state->fresh)
+	{
+		INSTR_TIME_SET_CURRENT(start);
+		if (!dispatch_sync_directory(options))
+		{
+			return false;
+		}
+		state->directorySyncCount++;
+		state->directorySyncSeconds += dispatch_elapsed(start);
+		state->fresh = false;
+	}
+
+	shared_store(&options->shared->assignedSeq, state->batchLast);
+	state->publishedSeq = state->batchLast;
+	state->batchSize = 0;
+	state->batchCount = 0;
+	return true;
+}
+
+
+static bool
+dispatch_append(DispatchState *state, const SpoolAssignmentRecord *record)
+{
+	uint64_t segment = state->reader.segment;
+	if (state->segment != segment &&
+		(!dispatch_flush(state) || !dispatch_open_log(state, segment)))
+	{
+		return false;
+	}
+	size_t size = spool_assignment_encode(record, state->batch + state->batchSize);
+	if (size == 0)
+	{
+		log_error("Invalid assignment for transaction %" PRIu64, record->seq);
+		return false;
+	}
+	state->batchSize += size;
+	state->batchCount++;
+	state->batchLast = record->seq;
+	return true;
+}
+
+
+static bool
+dispatch_stopping(const DispatchState *state)
+{
+	return shared_load(&state->options->shared->stop) ||
+		   asked_to_stop || asked_to_stop_fast || asked_to_quit;
+}
+
+
+static bool
+dispatch_pause(DispatchState *state, DispatchWaitReason reason)
+{
+	if (!dispatch_flush(state))
+	{
+		return false;
+	}
+	if (getppid() != state->parent)
+	{
+		log_error("Parent process %d exited while dispatching", state->parent);
+		return false;
+	}
+	if (!dispatch_stopping(state))
+	{
+		instr_time start;
+		INSTR_TIME_SET_CURRENT(start);
+		pg_usleep(1000L);
+		state->waitSeconds[reason] += dispatch_elapsed(start);
+	}
+	return true;
+}
+
+
+static void
+dispatch_progress(DispatchState *state)
+{
+	const DispatchRunOptions *options = state->options;
+	for (unsigned int worker = 0; worker < options->workerCount; worker++)
+	{
+		const FollowWorkerProgress *shared = &options->shared->workers[worker];
+		FollowWorkerProgress *local = &state->workers[worker];
+		local->progress = shared_load(&shared->progress);
+		local->sendingSeq = shared_load(&shared->sendingSeq);
+		dispatch_map_release(&state->map, worker, local->progress);
+	}
+}
+
+
+static bool
+dispatch_starving(const DispatchState *state)
+{
+	for (unsigned int worker = 0; worker < state->options->workerCount; worker++)
+	{
+		const DispatchTxn *head = state->map.workers[worker].head;
+		if (head != NULL && head->seq > state->publishedSeq)
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
+
+static bool
+dispatch_classify_relation(DispatchState *state, PgoutputRelationCache *relation,
+						   bool persist, RelationClass *class)
+{
+	DispatchRelation *entry = NULL;
+	HASH_FIND_INT(state->relations, &relation->relOid, entry);
+	if (entry == NULL)
+	{
+		entry = (DispatchRelation *) calloc(1, sizeof(DispatchRelation));
+		if (entry == NULL)
+		{
+			log_error(ALLOCATION_FAILED_ERROR);
+			return false;
+		}
+		entry->oid = relation->relOid;
+		entry->recordOffset = UINT64_MAX;
+		HASH_ADD_INT(state->relations, oid, entry);
+	}
+
+	if (entry->recordOffset != relation->spoolRecordOffset)
+	{
+		TargetApplyFacts facts;
+		if (!facts_read(state->options->target, relation, &facts))
+		{
+			return false;
+		}
+		facts_log(relation, &facts);
+		entry->recordOffset = relation->spoolRecordOffset;
+		entry->class = facts_class(&facts, relation->replicaIdentity == 'f');
+		entry->stored = false;
+	}
+	if (persist && !entry->stored)
+	{
+		if (!facts_store(state->options->catalog, entry->oid, entry->recordOffset,
+						 entry->class))
+		{
+			return false;
+		}
+		entry->stored = true;
+	}
+
+	*class = entry->class;
+	return true;
+}
+
+
+static bool
+dispatch_classify(void *arg, PgoutputRelationCache *relation, RelationClass *class)
+{
+	return dispatch_classify_relation(arg, relation, true, class);
+}
+
+
+static void
+dispatch_free_context(StreamContext *context)
+{
+	PgoutputRelationCache *relation = NULL;
+	PgoutputRelationCache *next = NULL;
+	HASH_ITER(hh, context->pgoutputRelationCache, relation, next)
+	{
+		pgoutput_forget_relation(context, relation->relOid);
+	}
+}
+
+
+static bool
+dispatch_start_facts(DispatchState *state)
+{
+	const DispatchRunOptions *options = state->options;
+	SpoolRelationCursor relations;
+	StreamContext context = { 0 };
+	bool ok = spool_relation_cursor_open(&relations, options->dirname) &&
+			  facts_compare(options->catalog, options->target, &relations) &&
+			  spool_relation_cursor_advance(&relations, UINT64_MAX, UINT64_MAX, &context);
+	PgoutputRelationCache *relation = NULL;
+	PgoutputRelationCache *next = NULL;
+	HASH_ITER(hh, context.pgoutputRelationCache, relation, next)
+	{
+		RelationClass class;
+		ok = ok && dispatch_classify_relation(state, relation, false, &class);
+	}
+	dispatch_free_context(&context);
+	spool_relation_cursor_close(&relations);
+	return ok;
+}
+
+
+static void
+dispatch_count_writers(DispatchState *state)
+{
+	for (size_t i = 0; i < state->keys.tables.len / sizeof(DispatchTableKey); i++)
+	{
+		DispatchTableKey table;
+		memcpy(&table, state->keys.tables.data + i * sizeof(table), sizeof(table)); /* IGNORE-BANNED */
+		DispatchRelation *relation = NULL;
+		HASH_FIND_INT(state->relations, &table.oid, relation);
+		if (table.writer && relation != NULL)
+		{
+			relation->writers++;
+		}
+	}
+}
+
+
+static void
+dispatch_log_stats(DispatchState *state)
+{
+	struct rusage usage;
+	long rssKiB = getrusage(RUSAGE_SELF, &usage) == 0 ? usage.ru_maxrss : 0;
+#ifdef __APPLE__
+	rssKiB /= 1024;
+#endif
+	log_info("Dispatcher stats: empty_index_s=%.6f budget_s=%.6f barrier_s=%.6f "
+			 "cut_s=%.6f assignment_syncs=%" PRIu64 " assignment_sync_s=%.6f "
+													"directory_syncs=%" PRIu64
+			 " directory_sync_s=%.6f map_peak=%zu rss_kib=%ld",
+			 state->waitSeconds[DISPATCH_EMPTY], state->waitSeconds[DISPATCH_BUDGET],
+			 state->waitSeconds[DISPATCH_BARRIER], state->waitSeconds[DISPATCH_CUT],
+			 state->syncCount, state->syncSeconds, state->directorySyncCount,
+			 state->directorySyncSeconds, state->map.peak, rssKiB);
+
+	DispatchRelation *relation = NULL;
+	DispatchRelation *next = NULL;
+	HASH_ITER(hh, state->relations, relation, next)
+	{
+		if (relation->writers > 0)
+		{
+			log_info("Dispatcher table writers: oid=%u transactions=%" PRIu64,
+					 relation->oid, relation->writers);
+		}
+	}
+}
+
+
+static bool
+dispatch_next_record(DispatchState *state, uint64_t durable, bool *available)
+{
+	SpoolIndexRecord *txn = &state->reader.record;
+	while (!state->hasRecord && state->reader.nextSeq <= durable)
+	{
+		uint64_t expected = state->reader.nextSeq;
+		if (!spool_reader_next(&state->reader, &state->hasRecord))
+		{
+			return false;
+		}
+		if (!state->hasRecord)
+		{
+			log_error("Published index is missing transaction %" PRIu64, expected);
+			return false;
+		}
+		if (txn->seq != expected || txn->endLSN <= state->indexedLSN)
+		{
+			log_error("Invalid durable index order at transaction %" PRIu64, txn->seq);
+			return false;
+		}
+		state->indexedLSN = txn->endLSN;
+		state->hasRecord = txn->endLSN > state->watermark;
+	}
+	*available = state->hasRecord && txn->seq <= durable;
+	return true;
+}
+
+
+/* Check the first retained transaction before publishing a recovered prefix. */
+static bool
+dispatch_validate_start(DispatchState *state, const DispatchRecovery *recovery)
+{
+	if (recovery->lastLSN <= state->watermark)
+	{
+		return true;
+	}
+	bool available;
+	if (!dispatch_next_record(state, recovery->lastSeq, &available))
+	{
+		return false;
+	}
+	if (!available || state->reader.record.seq < recovery->firstSeq)
+	{
+		log_error(
+			"Recovered assignments do not start at the first transaction above the watermark");
+		return false;
+	}
+	return true;
+}
+
+
+static bool
+dispatch_drained(DispatchState *state, const uint64_t *end)
+{
+	uint64_t watermark = shared_load(&state->options->shared->lowWaterMark);
+	for (unsigned int worker = 0; worker < state->options->workerCount; worker++)
+	{
+		if (end[worker] > Max(watermark, state->workers[worker].progress))
+		{
+			return false;
+		}
+	}
+	return true;
+}
+
+
+static bool
+dispatch_drain(DispatchState *state, const uint64_t *end)
+{
+	for (;;)
+	{
+		dispatch_progress(state);
+		if (dispatch_stopping(state) || dispatch_drained(state, end))
+		{
+			return true;
+		}
+		if (!dispatch_pause(state, DISPATCH_BARRIER))
+		{
+			return false;
+		}
+	}
+}
+
+
+static bool
+dispatch_loop(DispatchState *state, const DispatchRecovery *recovery)
+{
+	const DispatchRunOptions *options = state->options;
+	uint64_t workerEnd[MAX_WAL_WORKERS] = { 0 };
+
+	/* Drain recovered work until the startup path can rebuild its dependencies. */
+	if (!dispatch_drain(state, recovery->workerEnd))
+	{
+		return false;
+	}
+
+	while (!dispatch_stopping(state))
+	{
+		bool available;
+		uint64_t durable = shared_load(&options->shared->durableSeq);
+		if (!dispatch_next_record(state, durable, &available))
+		{
+			return false;
+		}
+		SpoolIndexRecord *txn = &state->reader.record;
+		uint64_t cut = shared_load(&options->shared->cut);
+		if (!available || (cut > 0 && txn->endLSN > cut))
+		{
+			if (!dispatch_pause(state, available ? DISPATCH_CUT : DISPATCH_EMPTY))
+			{
+				return false;
+			}
+			continue;
+		}
+		if (txn->seq <= recovery->lastSeq)
+		{
+			state->hasRecord = false;
+			continue;
+		}
+
+		dispatch_progress(state);
+		if (!dispatch_budget_open(&state->map, state->workers, options->workerCount,
+								  options->groupMaxTxns, options->groupMaxRows))
+		{
+			if (!dispatch_pause(state, DISPATCH_BUDGET))
+			{
+				return false;
+			}
+			continue;
+		}
+		if (!dispatch_keys_read(&state->extractor, &state->reader, &state->context,
+								&state->keys))
+		{
+			return false;
+		}
+
+		bool barrier = state->keys.barrier != BARRIER_NONE;
+		if (barrier)
+		{
+			if (!dispatch_drain(state, workerEnd))
+			{
+				return false;
+			}
+		}
+		while (!dispatch_stopping(state) &&
+			   (cut = shared_load(&options->shared->cut)) > 0 && txn->endLSN > cut)
+		{
+			if (!dispatch_pause(state, DISPATCH_CUT))
+			{
+				return false;
+			}
+		}
+		if (dispatch_stopping(state))
+		{
+			break;
+		}
+		DispatchAssignment assignment;
+		if (!dispatch_assign(&state->map, txn, &state->keys, state->workers,
+							 options->workerCount, &assignment) ||
+			!dispatch_map_add(&state->map, txn, assignment.worker, &state->keys))
+		{
+			log_error("Failed to assign transaction %" PRIu64, txn->seq);
+			return false;
+		}
+
+		SpoolAssignmentRecord record = {
+			.seq = txn->seq, .endLSN = txn->endLSN, .worker = assignment.worker,
+			.barrier = barrier, .waitCount = assignment.waitCount
+		};
+		for (unsigned int i = 0; i < assignment.waitCount; i++)
+		{
+			record.waits[i] = (SpoolAssignmentWait) {
+				.worker = assignment.waits[i].worker, .endLSN = assignment.waits[i].endLSN
+			};
+		}
+		if (!dispatch_append(state, &record))
+		{
+			return false;
+		}
+		dispatch_count_writers(state);
+		workerEnd[assignment.worker] = txn->endLSN;
+		state->hasRecord = false;
+
+		if ((state->batchCount == DISPATCH_BATCH_MAX || dispatch_starving(state)) &&
+			!dispatch_flush(state))
+		{
+			return false;
+		}
+		if (barrier && !dispatch_drain(state, workerEnd))
+		{
+			return false;
+		}
+	}
+	return dispatch_flush(state);
+}
+
+
+bool
+dispatch_run(const DispatchRunOptions *options)
+{
+	if (options->shared == NULL || options->catalog == NULL || options->target == NULL ||
+		options->workerCount < 2 || options->workerCount > MAX_WAL_WORKERS ||
+		options->groupMaxTxns <= 0 || options->groupMaxRows <= 0 ||
+		options->barrierRows == 0 ||
+		shared_load(&options->shared->assignedSeq) != 0)
+	{
+		log_error("Invalid dispatcher setup");
+		return false;
+	}
+
+	DispatchState state = {
+		.options = options,
+		.parent = getppid(),
+		.watermark = shared_load(&options->shared->lowWaterMark),
+		.log = { .fd = -1 },
+		.extractor = {
+			.rowLimit = options->barrierRows, .classify = dispatch_classify, .arg = &state
+		}
+	};
+	dispatch_keys_init(&state.keys);
+
+	DispatchRecovery recovery = { 0 };
+	bool ok = spool_reader_open(&state.reader, options->dirname, state.watermark);
+
+	/* W picks a segment, but validate its index order before dropping old records. */
+	state.reader.after = 0;
+	ok = ok && dispatch_start_facts(&state) &&
+		 dispatch_recover(options, &recovery) &&
+		 dispatch_validate_start(&state, &recovery);
+	if (ok)
+	{
+		state.publishedSeq = recovery.lastSeq;
+		shared_store(&options->shared->assignedSeq, recovery.lastSeq);
+		ok = dispatch_loop(&state, &recovery);
+	}
+
+	dispatch_log_stats(&state);
+	DispatchRelation *relation = NULL;
+	DispatchRelation *next = NULL;
+	HASH_ITER(hh, state.relations, relation, next)
+	{
+		HASH_DEL(state.relations, relation);
+		free(relation);
+	}
+	dispatch_free_context(&state.context);
+	dispatch_keys_close(&state.extractor);
+	dispatch_keys_free(&state.keys);
+	dispatch_map_free(&state.map);
+	spool_reader_close(&state.reader);
+	(void) close(state.log.fd);
+	return ok;
 }

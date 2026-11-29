@@ -1,0 +1,19 @@
+# check: assignment batch is unpublished at file sync
+--- a/src/bin/pgcopydb/ld_dispatch.c
++++ b/src/bin/pgcopydb/ld_dispatch.c
+@@ -894,6 +894,7 @@
+ 
+ 	instr_time start;
+ 	INSTR_TIME_SET_CURRENT(start);
++	shared_store(&options->shared->assignedSeq, state->batchLast);
+ 	if (!dispatch_sync(options, log->fd, log->filename, false, log->size))
+ 	{
+ 		return false;
+@@ -913,7 +914,6 @@
+ 		state->fresh = false;
+ 	}
+ 
+-	shared_store(&options->shared->assignedSeq, state->batchLast);
+ 	state->publishedSeq = state->batchLast;
+ 	state->batchSize = 0;
+ 	state->batchCount = 0;

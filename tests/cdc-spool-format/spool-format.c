@@ -1,7 +1,7 @@
 /*
  * The spool format of performance mode: the checksum, the segment header and
  * frame codecs, the writer with its sync order, the transaction index, the
- * relation log with its cursor, the start and the reader, pgcopydb list spool,
+ * assignment codec, the relation log, the start and reader, pgcopydb list spool,
  * and the statements that the builders of 9d8b660 make of a spooled transaction,
  * the same as on the SQLite path.
  */
@@ -948,6 +948,121 @@ test_index_record(void)
 		buf[bit / 8] ^= (char) (1 << (bit % 8));
 	}
 	check(ok, "an index record with any one bit flipped is invalid");
+}
+
+
+static void
+test_assignment_record(void)
+{
+	SpoolAssignmentRecord record = {
+		.seq = 0x0102030405060708,
+		.endLSN = 0x6162636465666768,
+		.worker = 4,
+		.barrier = true,
+		.waitCount = 2,
+		.waits = {
+			{ .worker = 0, .endLSN = 0x2122232425262728 },
+			{ .worker = 7, .endLSN = 0x3132333435363738 }
+		}
+	};
+	char want[45] = { 0 };
+	char buf[SPOOL_ASSIGNMENT_RECORD_MAX + 1] = { 0 };
+	SpoolAssignmentRecord read = { 0 };
+	size_t used = 0;
+
+	be64(want, record.seq);
+	be64(want + 8, record.endLSN);
+	want[16] = 4;
+	want[17] = 1;
+	want[18] = 2;
+	be32(want + 19, spool_crc32c(want, 19));
+	be64(want + 24, record.waits[0].endLSN);
+	want[32] = 7;
+	be64(want + 33, record.waits[1].endLSN);
+	be32(want + 41, spool_crc32c(want, 41));
+
+	size_t len = spool_assignment_encode(&record, buf);
+	check(len == sizeof(want) && memcmp(buf, want, sizeof(want)) == 0,
+		  "an assignment record holds its fields big-endian at fixed offsets");
+	check(spool_assignment_decode(buf, sizeof(want) + 1, &read, &used) ==
+		  SPOOL_FRAME_OK && used == sizeof(want) &&
+		  read.seq == record.seq && read.endLSN == record.endLSN &&
+		  read.worker == record.worker && read.barrier == record.barrier &&
+		  read.waitCount == record.waitCount &&
+		  read.waits[0].worker == record.waits[0].worker &&
+		  read.waits[0].endLSN == record.waits[0].endLSN &&
+		  read.waits[1].worker == record.waits[1].worker &&
+		  read.waits[1].endLSN == record.waits[1].endLSN,
+		  "an assignment reader consumes one record and decodes its fields");
+
+	bool allShort = true;
+	used = 0;
+	read.seq = 0;
+
+	for (size_t cut = 0; cut < sizeof(want); cut++)
+	{
+		size_t needed = cut < SPOOL_ASSIGNMENT_HEADER_SIZE ? 0 : sizeof(want);
+		if (spool_assignment_decode(buf, cut, &read, &used) != SPOOL_FRAME_SHORT ||
+			used != needed || read.seq != 0)
+		{
+			allShort = false;
+		}
+	}
+	check(allShort, "every cut inside an assignment leaves the reader at its start");
+
+	buf[40] ^= 1;
+	check(spool_assignment_decode(buf, sizeof(want), &read, &used) == SPOOL_FRAME_BAD &&
+		  used == 0 && read.seq == 0,
+		  "an assignment with a bad checksum is damage");
+	memcpy(buf, want, sizeof(want));
+	buf[18] ^= 4;
+	check(spool_assignment_decode(buf, sizeof(want), &read, &used) == SPOOL_FRAME_BAD &&
+		  used == 0,
+		  "a damaged wait count cannot make a complete assignment look short");
+
+	const struct
+	{
+		int offset;
+		size_t width;
+		int value;
+	}
+	badPrefixes[] = {
+		{ 0, 8, 0 },
+		{ 8, 8, 0 },
+		{ 16, 1, MAX_WAL_WORKERS },
+		{ 17, 1, 2 },
+		{ 18, 1, MAX_WAL_WORKERS }
+	};
+	bool rejectsBadPrefixes = true;
+	for (size_t i = 0; i < lengthof(badPrefixes); i++)
+	{
+		memcpy(buf, want, SPOOL_ASSIGNMENT_HEADER_SIZE);
+		memset(buf + badPrefixes[i].offset, badPrefixes[i].value, badPrefixes[i].width);
+		be32(buf + 19, spool_crc32c(buf, 19));
+		if (spool_assignment_decode(buf, SPOOL_ASSIGNMENT_HEADER_SIZE, &read, &used) !=
+			SPOOL_FRAME_BAD || used != 0 || read.seq != 0)
+		{
+			rejectsBadPrefixes = false;
+		}
+	}
+	check(rejectsBadPrefixes,
+		  "malformed assignment prefixes are damage even without waits");
+
+	memcpy(buf, want, sizeof(want));
+	buf[32] = buf[23];
+	be32(buf + 41, spool_crc32c(buf, 41));
+	check(spool_assignment_decode(buf, sizeof(want), &read, &used) == SPOOL_FRAME_BAD,
+		  "a valid checksum cannot make a duplicate wait valid");
+	record.waits[0].worker = record.worker;
+	check(spool_assignment_encode(&record, buf) == 0,
+		  "an assignment writer refuses a wait on its own worker");
+
+	record.waitCount = 0;
+	record.barrier = false;
+	len = spool_assignment_encode(&record, buf);
+	check(len == 27 && spool_assignment_decode(buf, len, &read, &used) ==
+		  SPOOL_FRAME_OK && used == len && read.waitCount == 0 && !read.barrier,
+		  "an assignment with no waits holds only its prefix and checksum");
 }
 
 
@@ -6570,6 +6685,7 @@ main(int argc, char **argv)
 	test_write_failure_is_final(dir);
 	test_sync_failure_is_final(dir);
 	test_index_record();
+	test_assignment_record();
 	test_transaction(dir);
 	test_empty_transactions(dir);
 	test_begin_without_lsn(dir);

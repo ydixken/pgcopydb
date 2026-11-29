@@ -297,7 +297,7 @@ spool_usable(const SpoolSegment *segment)
  * spool_write writes all of buf to the segment file, as write(2) may write
  * less than it was given.
  */
-static bool
+bool
 spool_write(SpoolSegment *segment, const char *buf, size_t length)
 {
 	while (length > 0)
@@ -583,6 +583,124 @@ spool_index_decode(const char *buf, uint64_t size, SpoolIndexRecord *record)
 	*record = read;
 
 	return true;
+}
+
+
+static bool
+spool_assignment_header_valid(const SpoolAssignmentRecord *record)
+{
+	return record->seq > 0 && record->endLSN > 0 && record->worker < MAX_WAL_WORKERS &&
+		   record->waitCount < MAX_WAL_WORKERS;
+}
+
+
+static bool
+spool_assignment_waits_valid(const SpoolAssignmentRecord *record)
+{
+	bool seen[MAX_WAL_WORKERS] = { false };
+	seen[record->worker] = true;
+
+	for (unsigned int i = 0; i < record->waitCount; i++)
+	{
+		const SpoolAssignmentWait *wait = &record->waits[i];
+		if (wait->worker >= MAX_WAL_WORKERS || seen[wait->worker] ||
+			wait->endLSN == 0 || wait->endLSN >= record->endLSN)
+		{
+			return false;
+		}
+		seen[wait->worker] = true;
+	}
+
+	return true;
+}
+
+
+/* spool_assignment_encode returns zero for an invalid assignment. */
+size_t
+spool_assignment_encode(const SpoolAssignmentRecord *record, char *buf)
+{
+	if (!spool_assignment_header_valid(record) || !spool_assignment_waits_valid(record))
+	{
+		return 0;
+	}
+
+	spool_put_u64(buf, record->seq);
+	spool_put_u64(buf + 8, record->endLSN);
+	buf[16] = (char) record->worker;
+	buf[17] = record->barrier ? 1 : 0;
+	buf[18] = (char) record->waitCount;
+	spool_put_u32(buf + 19, spool_crc32c(buf, 19));
+
+	int pos = SPOOL_ASSIGNMENT_HEADER_SIZE;
+	for (unsigned int i = 0; i < record->waitCount; i++)
+	{
+		buf[pos++] = (char) record->waits[i].worker;
+		spool_put_u64(buf + pos, record->waits[i].endLSN);
+		pos += 8;
+	}
+	spool_put_u32(buf + pos, spool_crc32c(buf, pos));
+
+	return pos + 4;
+}
+
+
+/* The prefix CRC keeps a damaged wait count from looking like a short tail. */
+SpoolFrameStatus
+spool_assignment_decode(const char *buf, size_t size, SpoolAssignmentRecord *record,
+						size_t *used)
+{
+	*used = 0;
+	if (size < SPOOL_ASSIGNMENT_HEADER_SIZE)
+	{
+		return SPOOL_FRAME_SHORT;
+	}
+
+	int pos = 19;
+	if (pgout_u32(buf, &pos, SPOOL_ASSIGNMENT_HEADER_SIZE) != spool_crc32c(buf, 19))
+	{
+		return SPOOL_FRAME_BAD;
+	}
+
+	pos = 0;
+	SpoolAssignmentRecord read = { 0 };
+	read.seq = pgout_u64(buf, &pos, SPOOL_ASSIGNMENT_HEADER_SIZE);
+	read.endLSN = pgout_u64(buf, &pos, SPOOL_ASSIGNMENT_HEADER_SIZE);
+	read.worker = (unsigned char) buf[16];
+	read.barrier = buf[17] == 1;
+	read.waitCount = (unsigned char) buf[18];
+	if (!spool_assignment_header_valid(&read) || (buf[17] != 0 && buf[17] != 1))
+	{
+		return SPOOL_FRAME_BAD;
+	}
+
+	int length = SPOOL_ASSIGNMENT_HEADER_SIZE + read.waitCount *
+				 SPOOL_ASSIGNMENT_WAIT_SIZE + 4;
+	if (size < (size_t) length)
+	{
+		*used = length;
+		return SPOOL_FRAME_SHORT;
+	}
+
+	pos = length - 4;
+	if (pgout_u32(buf, &pos, length) != spool_crc32c(buf, length - 4))
+	{
+		return SPOOL_FRAME_BAD;
+	}
+
+	pos = SPOOL_ASSIGNMENT_HEADER_SIZE;
+	for (unsigned int i = 0; i < read.waitCount; i++)
+	{
+		read.waits[i].worker = (unsigned char) buf[pos++];
+		read.waits[i].endLSN = pgout_u64(buf, &pos, length);
+	}
+	if (!spool_assignment_waits_valid(&read))
+	{
+		return SPOOL_FRAME_BAD;
+	}
+
+	*record = read;
+	*used = length;
+	return SPOOL_FRAME_OK;
 }
 
 
@@ -1845,7 +1963,7 @@ spool_lowest_above(PQExpBuffer list, uint64_t bound)
  * spool_pread reads length bytes at offset, fewer only at the end of the
  * file, and sets done to the number read.
  */
-static bool
+bool
 spool_pread(int fd, const char *path, char *buf, uint64_t length,
 			uint64_t offset, uint64_t *done)
 {

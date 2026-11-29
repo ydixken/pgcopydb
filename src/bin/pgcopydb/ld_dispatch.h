@@ -57,6 +57,30 @@ typedef struct DispatchAssignment
 	DispatchWait waits[MAX_WAL_WORKERS - 1];
 } DispatchAssignment;
 
+typedef struct DispatchLogReader
+{
+	char filename[MAXPGPATH];
+	int fd;
+	uint64_t nextSeq;
+	uint64_t offset;
+} DispatchLogReader;
+
+typedef struct DispatchRunOptions
+{
+	const char *dirname;
+	FollowShared *shared;
+	unsigned int workerCount;
+	int groupMaxTxns;
+	int groupMaxRows;
+	uint64_t barrierRows;
+	DatabaseCatalog *catalog;
+	PGSQL *target;
+
+	/* A sync hook must make fd durable before returning success. */
+	bool (*sync)(const char *path, int fd, void *context);
+	void *syncContext;
+} DispatchRunOptions;
+
 const DispatchWriter * dispatch_map_find(const DispatchMap *map, uint64_t hash, bool
 										 table);
 
@@ -76,5 +100,11 @@ bool dispatch_assign(const DispatchMap *map, const SpoolIndexRecord *txn,
 					 unsigned int workerCount, DispatchAssignment *assignment);
 bool dispatch_budget_open(const DispatchMap *map, const FollowWorkerProgress *workers,
 						  unsigned int workerCount, int groupMaxTxns, int groupMaxRows);
+
+bool dispatch_log_open(DispatchLogReader *reader, const char *dirname, uint64_t segment);
+bool dispatch_log_next(DispatchLogReader *reader, uint64_t publishedSeq,
+					   SpoolAssignmentRecord *record, bool *found);
+void dispatch_log_close(DispatchLogReader *reader);
+bool dispatch_run(const DispatchRunOptions *options);
 
 #endif

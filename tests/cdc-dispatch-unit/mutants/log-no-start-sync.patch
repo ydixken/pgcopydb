@@ -1,0 +1,12 @@
+# check: startup syncs the existing tail before publishing it
+--- a/src/bin/pgcopydb/ld_dispatch.c
++++ b/src/bin/pgcopydb/ld_dispatch.c
+@@ -723,7 +723,7 @@
+ 		log_error("Failed to truncate assignment log \"%s\": %m", reader.filename);
+ 		ok = false;
+ 	}
+-	if (ok)
++	if (ok && torn)
+ 	{
+ 		ok = dispatch_sync(options, reader.fd, reader.filename, false, reader.offset);
+ 	}

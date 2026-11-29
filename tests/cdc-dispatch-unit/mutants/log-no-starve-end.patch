@@ -1,0 +1,13 @@
+# check: an idle worker's first assignment ends the batch
+--- a/src/bin/pgcopydb/ld_dispatch.c
++++ b/src/bin/pgcopydb/ld_dispatch.c
+@@ -1322,7 +1322,8 @@
+ 		workerEnd[assignment.worker] = txn->endLSN;
+ 		state->hasRecord = false;
+ 
+-		if ((state->batchCount == DISPATCH_BATCH_MAX || dispatch_starving(state)) &&
++		if ((state->batchCount == DISPATCH_BATCH_MAX ||
++			 (false && dispatch_starving(state))) &&
+ 			!dispatch_flush(state))
+ 		{
+ 			return false;
