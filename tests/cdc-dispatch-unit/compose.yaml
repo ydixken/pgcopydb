@@ -1,4 +1,14 @@
 services:
+  target:
+    image: postgres:${PGVERSION:-16}
+    env_file:
+      - ../postgres.env
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U $$POSTGRES_USER"]
+      interval: 1s
+      timeout: 3s
+      retries: 30
+
   test:
     image: cdc-dispatch-unit
     build:
@@ -6,6 +16,12 @@ services:
       target: build
       args:
         PGVERSION: ${PGVERSION:-16}
+    depends_on:
+      target:
+        condition: service_healthy
+    env_file:
+      - ../uris.env
     environment:
+      PGSSLMODE: disable
       PGCOPYDB_FOLLOW_MODE: performance
     command: /usr/src/pgcopydb/tests/cdc-dispatch-unit/run.sh

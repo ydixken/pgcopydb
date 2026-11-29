@@ -16,14 +16,22 @@ for obj in *.o; do
 done
 
 "${cc[@]}" -Dmain=pgcopydb_main -Wno-missing-prototypes -c main.c -o /tmp/main.o
-"${cc[@]}" -I. -c "${here}/dispatch.c" -o /tmp/dispatch.o
+for name in dispatch facts; do
+    "${cc[@]}" -I. -c "${here}/${name}.c" -o "/tmp/${name}.o"
+done
 
 link_test() {
-    "${cc[@]}" /tmp/dispatch.o /tmp/main.o "${objs[@]}" "${libs[@]}" -o /tmp/dispatch
+    for name in dispatch facts; do
+        "${cc[@]}" "/tmp/${name}.o" /tmp/main.o "${objs[@]}" "${libs[@]}" -o "/tmp/${name}"
+    done
+}
+
+run_tests() {
+    /tmp/dispatch && /tmp/facts
 }
 
 link_test
-/tmp/dispatch
+run_tests
 
 for mutant in "${here}"/mutants/*.patch; do
     check=$(sed -n 's/^# check: //p' "${mutant}")
@@ -32,7 +40,7 @@ for mutant in "${here}"/mutants/*.patch; do
     make -s -j"$(nproc)" pgcopydb
     link_test
     rc=0
-    /tmp/dispatch > /tmp/mutant.log 2>&1 || rc=$?
+    run_tests > /tmp/mutant.log 2>&1 || rc=$?
     cat /tmp/mutant.log
     test "${rc}" -eq 1
     grep -Fx "FAIL: ${check}" /tmp/mutant.log

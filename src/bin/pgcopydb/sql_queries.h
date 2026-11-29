@@ -23,6 +23,7 @@ bool pgcopydb_sql_list_ext_schemas(const char **sql);
 bool pgcopydb_sql_list_ext_versions(const char **sql);
 bool pgcopydb_sql_list_extensions(const char **sql);
 bool pgcopydb_sql_list_schemas(const char **sql);
+bool pgcopydb_sql_list_target_apply_facts(const char **sql);
 
 /* Unified parameterized queries (replace old per-filter-type variants) */
 bool pgcopydb_sql_list_source_tables(const char **sql);

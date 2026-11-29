@@ -31,6 +31,7 @@ typedef struct PgoutputAttrCache
 	int colIndex;                   /* hash key: zero-based position */
 	char attname[PG_NAMEDATALEN];
 	uint32_t typeOID;
+	int32_t typmod;
 	bool isReplicaIdentity;         /* true if flags bit 0x01 is set */
 	UT_hash_handle hh;
 } PgoutputAttrCache;
@@ -107,6 +108,7 @@ bool parsePgoutputMessage(struct StreamContext *context,
 						  struct DatabaseCatalog *outputDB,
 						  int64_t outputId);
 void free_pgoutput_message(PgoutputMessage *msg);
+void pgoutput_forget_relation(struct StreamContext *context, uint32_t relOid);
 bool pgoutput_replace_relation(struct StreamContext *context,
 							   const char *buf, int bufLen);
 bool pgoutput_spool_change(struct StreamContext *context,

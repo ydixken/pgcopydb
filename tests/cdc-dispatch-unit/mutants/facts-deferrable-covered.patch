@@ -1,0 +1,12 @@
+# check: deferrable primary key under FULL is keyless
+--- a/src/bin/pgcopydb/sql/list_target_apply_facts.sql
++++ b/src/bin/pgcopydb/sql/list_target_apply_facts.sql
+@@ -16,7 +16,7 @@
+                      on r.ev_class = f.oid where r.ev_type <> '1'
+                     and r.ev_enabled in ('R','A')) as rule
+ ), slots as (
+-    select i.indexrelid, i.indisexclusion, i.indisvalid, i.indisready, i.indimmediate,
++    select i.indexrelid, i.indisexclusion, i.indisvalid, i.indisready, true as indimmediate,
+            i.indpred is not null as partial, i.indnkeyatts, k.pos,
+            f.oid as relid, i.indkey[k.pos] as attnum,
+            i.indcollation[k.pos] as collation, i.indclass[k.pos] as opclass

@@ -45,6 +45,11 @@
 	"  family integer not null, weight integer not null, " \
 	"  bytes integer not null, worker integer not null)"
 
+#define CDC_TARGET_FACTS_DDL \
+	"create table if not exists cdc_target_facts(" \
+	"oid integer primary key, fact text not null, class integer not null, " \
+	"record_offset integer not null check(record_offset >= 0))"
+
 /*
  * pgcopydb catalog cache is a SQLite database with the following schema.
  *
@@ -295,6 +300,7 @@ static char *sourceDBcreateTableDDLs[] = {
 
 	WAL_WORKER_SETUP_DDL,
 	WAL_WORKER_TABLE_DDL,
+	CDC_TARGET_FACTS_DDL,
 
 	/* All indexes other than s_i_tableoid / s_c_indexoid stay here so they are
 	 * created on empty tables and enforce uniqueness during data load. */
@@ -1773,7 +1779,8 @@ catalog_upgrade_schema(DatabaseCatalog *catalog)
 
 	if (catalog->type == DATABASE_CATALOG_TYPE_SOURCE &&
 		(!catalog_execute(catalog, WAL_WORKER_SETUP_DDL) ||
-		 !catalog_execute(catalog, WAL_WORKER_TABLE_DDL)))
+		 !catalog_execute(catalog, WAL_WORKER_TABLE_DDL) ||
+		 !catalog_execute(catalog, CDC_TARGET_FACTS_DDL)))
 	{
 		/* errors have already been logged */
 		(void) semaphore_unlock(&(catalog->sema));

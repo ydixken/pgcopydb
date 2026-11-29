@@ -90,6 +90,14 @@ pgcopydb_sql_list_schemas(const char **sql)
 
 
 bool
+pgcopydb_sql_list_target_apply_facts(const char **sql)
+{
+	*sql = sql_list_target_apply_facts;
+	return true;
+}
+
+
+bool
 pgcopydb_sql_list_source_tables(const char **sql)
 {
 	*sql = sql_list_source_tables;

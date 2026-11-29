@@ -1,0 +1,12 @@
+# check: missing target is a barrier
+--- a/src/bin/pgcopydb/ld_facts.c
++++ b/src/bin/pgcopydb/ld_facts.c
+@@ -8,7 +8,7 @@
+ RelationClass
+ facts_class(const TargetApplyFacts *facts, bool fullIdentity)
+ {
+-	if (!facts->relkind || facts->relkind == 'm' || facts->replicaTrigger ||
++	if (facts->relkind == 'm' || facts->replicaTrigger ||
+ 		facts->replicaRule)
+ 	{
+ 		return FACT_BARRIER;

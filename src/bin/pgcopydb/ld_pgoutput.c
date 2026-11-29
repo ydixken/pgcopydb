@@ -328,7 +328,7 @@ pgoutput_cache_relation(StreamContext *privateContext,
 			return false;
 		}
 		uint32_t typeOID = pgout_u32(buf, &pos, bufLen);
-		pgout_i32(buf, &pos, bufLen);  /* typmod — not used */
+		int32_t typmod = pgout_i32(buf, &pos, bufLen);
 
 		PgoutputAttrCache *attr =
 			(PgoutputAttrCache *) calloc(1, sizeof(PgoutputAttrCache));
@@ -342,6 +342,7 @@ pgoutput_cache_relation(StreamContext *privateContext,
 		attr->colIndex = i;
 		strlcpy(attr->attname, attname, sizeof(attr->attname));
 		attr->typeOID = typeOID;
+		attr->typmod = typmod;
 		attr->isReplicaIdentity = (flags & PGOUT_IS_REPLICA_IDENTITY) != 0;
 
 		HASH_ADD_INT(rel->attrs, colIndex, attr);
@@ -356,17 +357,9 @@ pgoutput_cache_relation(StreamContext *privateContext,
 }
 
 
-/*
- * pgoutput_replace_relation caches the RELATION message at buf, from its type
- * byte, in place of the cached definition of its relation, as the raw spool
- * logs a changed definition and pgoutput_cache_relation keeps the first one.
- */
-bool
-pgoutput_replace_relation(StreamContext *privateContext,
-						  const char *buf, int bufLen)
+void
+pgoutput_forget_relation(StreamContext *privateContext, uint32_t relOid)
 {
-	int pos = 1;
-	uint32_t relOid = pgout_u32(buf, &pos, bufLen);
 	PgoutputRelationCache *rel = NULL;
 
 	HASH_FIND_INT(privateContext->pgoutputRelationCache, &relOid, rel);
@@ -385,6 +378,15 @@ pgoutput_replace_relation(StreamContext *privateContext,
 		HASH_DEL(privateContext->pgoutputRelationCache, rel);
 		free(rel);
 	}
+}
+
+
+/* A changed definition takes the place of the last one before this frame. */
+bool
+pgoutput_replace_relation(StreamContext *privateContext, const char *buf, int bufLen)
+{
+	int pos = 1;
+	pgoutput_forget_relation(privateContext, pgout_u32(buf, &pos, bufLen));
 
 	return pgoutput_cache_relation(privateContext, buf, bufLen, 1);
 }

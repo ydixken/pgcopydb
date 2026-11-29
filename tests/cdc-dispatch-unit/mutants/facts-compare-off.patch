@@ -1,0 +1,12 @@
+# check: changed target class refuses resume
+--- a/src/bin/pgcopydb/ld_facts.c
++++ b/src/bin/pgcopydb/ld_facts.c
+@@ -278,7 +278,7 @@
+ 	if (ok)
+ 	{
+ 		RelationClass now = facts_class(&facts, rel->replicaIdentity == 'f');
+-		if (class != (int) now || stored == NULL || !streq(stored, classNames[now]))
++		if (false && (class != (int) now || stored == NULL || !streq(stored, classNames[now])))
+ 		{
+ 			log_error("Refusing to resume: target facts changed for \"%s\".\"%s\" "
+ 					  "(stored %s, now %s). Undo the change on the target or start over.",

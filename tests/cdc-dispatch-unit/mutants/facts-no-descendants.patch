@@ -1,0 +1,12 @@
+# check: trigger on one partition is a barrier
+--- a/src/bin/pgcopydb/sql/list_target_apply_facts.sql
++++ b/src/bin/pgcopydb/sql/list_target_apply_facts.sql
+@@ -7,7 +7,7 @@
+     select oid from root
+      union
+     select i.inhrelid from family f
+-      join pg_catalog.pg_inherits i on i.inhparent = f.oid
++      join pg_catalog.pg_inherits i on i.inhparent = f.oid and false
+ ), objects as (
+     select (select relkind from root) as kind,
+            exists (select from family f join pg_catalog.pg_trigger t
