@@ -23,9 +23,11 @@
 #include "cli_root.h"
 #include "copydb.h"
 #include "env_utils.h"
+#include "ld_dispatch.h"
 #include "ld_spool.h"
 #include "ld_store.h"
 #include "ld_stream.h"
+#include "ld_worker.h"
 #include "lock_utils.h"
 #include "log.h"
 #include "parsing_utils.h"
@@ -95,7 +97,9 @@ static bool setupConnection(PGSQL *pgsql, StreamApplyContext *context);
 static bool stream_apply_store_lsn(StreamApplyContext *context, uint64_t lsn,
 								   CopyDBSentinel *sentinel);
 static bool stream_apply_spool_session(StreamApplyContext *context);
+static bool stream_apply_spool_connect(StreamApplyContext *context);
 static bool stream_apply_spool_group_open(StreamApplyContext *context);
+static bool stream_apply_spool_ping(StreamApplyContext *context);
 static bool stream_apply_spool_stmt(void *context, ReplayDBStmt *s);
 static bool stream_apply_load_target_relkinds(StreamApplyContext *context);
 
@@ -105,6 +109,7 @@ static bool stream_apply_prepare(StreamApplyContext *context, const char *name,
 								 const char *sql);
 static bool stream_apply_group_open(StreamApplyContext *context, GUC *settings);
 static bool stream_apply_group_rollback(StreamApplyContext *context);
+static bool stream_apply_group_commit(StreamApplyContext *context);
 static bool stream_apply_group_close(StreamApplyContext *context,
 									 PipelineStateEntry *current);
 static bool stream_apply_finish_wal_worker(StreamSpecs *specs,
@@ -659,6 +664,57 @@ apply_group_limits(void)
 #define APPLY_SPOOL_POLL_MS 100
 
 
+/* A pipeline sync expects a result from a real query. */
+static bool
+stream_apply_spool_ping(StreamApplyContext *context)
+{
+	PGSQL *pg = &context->applyPgConn;
+	return pgsql_execute(pg, "select 1") && pgsql_sync_pipeline(pg);
+}
+
+
+WorkerAction
+worker_next_action(const WorkerDecision *state)
+{
+	if (state->stopping)
+	{
+		return WORKER_STOP;
+	}
+	if (state->groupOpen &&
+		(state->holdGeneration != 0 || state->want > state->origin))
+	{
+		return WORKER_FORCE_COMMIT;
+	}
+	if (state->groupOpen && state->groupLimit)
+	{
+		return WORKER_COMMIT;
+	}
+	if (state->holdGeneration != 0 &&
+		state->holdGeneration != state->acknowledgedHold)
+	{
+		return WORKER_ACK_HOLD;
+	}
+	if (!state->go || state->holdGeneration != 0)
+	{
+		return WORKER_IDLE;
+	}
+	if (state->hasRecord &&
+		(state->assignedElsewhere || state->endLSN <= state->origin))
+	{
+		return WORKER_SKIP;
+	}
+	if (!state->hasRecord || (state->cut != 0 && state->endLSN > state->cut))
+	{
+		return state->groupOpen ? WORKER_COMMIT : WORKER_IDLE;
+	}
+	if (state->waiting)
+	{
+		return state->groupOpen ? WORKER_COMMIT : WORKER_WAIT;
+	}
+	return WORKER_SEND;
+}
+
+
 /*
  * stream_apply_spool_open_reader opens the reader of the raw spool at the
  * position the target committed.
@@ -1072,8 +1128,7 @@ stream_apply_spool(StreamSpecs *specs, StreamApplyContext *context)
 			 */
 			if (feGetCurrentTimestamp() - sent >= APPLY_SPOOL_IDLE_PING_MS * 1000LL)
 			{
-				if (!pgsql_execute(&(context->applyPgConn), "select 1") ||
-					!pgsql_sync_pipeline(&(context->applyPgConn)))
+				if (!stream_apply_spool_ping(context))
 				{
 					log_error("Failed to hold the apply pipeline open "
 							  "while the source is idle");
@@ -1254,6 +1309,429 @@ stream_apply_spool(StreamSpecs *specs, StreamApplyContext *context)
 	(void) pipeline_state_sync(specs->sourceDB, &current);
 	specs->private.applyState = NULL;
 
+	return success;
+}
+
+
+typedef struct ApplyWorker
+{
+	StreamSpecs *specs;
+	StreamApplyContext *context;
+	FollowWorkerProgress *progress;
+	unsigned int index;
+	pid_t parent;
+	SpoolReader reader;
+	DispatchLogReader assignments;
+	SpoolAssignmentRecord assignment;
+	uint64_t segment;
+	uint64_t scannedLSN;
+	bool opened;
+	bool hasRecord;
+	int64_t lastSent;
+	double idleSeconds;
+	double waitSeconds;
+	uint64_t forcedCommits;
+} ApplyWorker;
+
+
+static bool
+worker_commit(ApplyWorker *worker)
+{
+	if (!stream_apply_group_commit(worker->context))
+	{
+		return false;
+	}
+	worker->lastSent = feGetCurrentTimestamp();
+	return shared_publish(worker->progress, worker->context->previousLSN);
+}
+
+
+static void
+worker_close_reader(ApplyWorker *worker)
+{
+	if (worker->opened)
+	{
+		spool_reader_close(&worker->reader);
+		worker->opened = false;
+	}
+	dispatch_log_close(&worker->assignments);
+	worker->segment = 0;
+	worker->scannedLSN = 0;
+	worker->hasRecord = false;
+}
+
+
+/* W chooses the segment. Check each index record before skipping its assignment. */
+static bool
+worker_open_reader(ApplyWorker *worker, uint64_t watermark)
+{
+	worker_close_reader(worker);
+	worker->opened = true;
+	bool opened = spool_reader_open(&worker->reader, worker->context->paths.dir,
+									watermark);
+	if (opened && (worker->reader.missingPrefix || worker->reader.indexFd < 0))
+	{
+		log_error("Published assignments are missing their index prefix at %X/%X",
+				  LSN_FORMAT_ARGS(watermark));
+		return false;
+	}
+	worker->reader.after = 0;
+	return opened;
+}
+
+
+static bool
+worker_read_record(ApplyWorker *worker, uint64_t published)
+{
+	SpoolReader *reader = &worker->reader;
+	uint64_t expected = reader->nextSeq;
+	bool found = false;
+
+	if (!spool_reader_next(reader, &found))
+	{
+		return false;
+	}
+	if (!found || reader->record.seq != expected ||
+		reader->record.endLSN <= worker->scannedLSN)
+	{
+		log_error("Published index is missing ordered transaction %" PRIu64,
+				  expected);
+		return false;
+	}
+	worker->scannedLSN = reader->record.endLSN;
+	if (worker->scannedLSN <= shared_load(&worker->specs->shared->lowWaterMark))
+	{
+		worker->assignment = (SpoolAssignmentRecord) {
+			.seq = expected, .endLSN = worker->scannedLSN, .worker = MAX_WAL_WORKERS
+		};
+		worker->hasRecord = true;
+		return true;
+	}
+	if (worker->segment != reader->segment)
+	{
+		dispatch_log_close(&worker->assignments);
+		if (!dispatch_log_open(&worker->assignments, reader->dirname, reader->segment))
+		{
+			return false;
+		}
+		worker->segment = reader->segment;
+	}
+
+	SpoolAssignmentRecord *assignment = &worker->assignment;
+	do {
+		if (!dispatch_log_next(&worker->assignments, published, assignment, &found))
+		{
+			return false;
+		}
+	} while (found && assignment->seq < expected);
+
+	if (!found && worker->scannedLSN <= shared_load(&worker->specs->shared->lowWaterMark))
+	{
+		/* Cleanup may remove an assignment after the index record is read. */
+		return true;
+	}
+	if (!found || assignment->seq != expected ||
+		assignment->endLSN != worker->scannedLSN ||
+		assignment->worker >= (unsigned int) worker->specs->walWorkers)
+	{
+		log_error("Invalid or missing published assignment for transaction %" PRIu64,
+				  expected);
+		return false;
+	}
+	for (unsigned int i = 0; i < assignment->waitCount; i++)
+	{
+		if (assignment->waits[i].worker >= (unsigned int) worker->specs->walWorkers)
+		{
+			log_error("Invalid worker in wait for transaction %" PRIu64, expected);
+			return false;
+		}
+	}
+	worker->hasRecord = true;
+	return true;
+}
+
+
+static bool
+worker_next_record(ApplyWorker *worker)
+{
+	FollowShared *shared = worker->specs->shared;
+
+	for (int attempt = 0; attempt < 3; attempt++)
+	{
+		uint64_t watermark = shared_load(&shared->lowWaterMark);
+		uint64_t published = shared_load(&shared->assignedSeq);
+
+		if (published == 0)
+		{
+			return true;
+		}
+		if (!worker->opened && !worker_open_reader(worker, watermark))
+		{
+			if (worker->reader.missingFile ||
+				(worker->reader.missingPrefix &&
+				 shared_load(&shared->lowWaterMark) > watermark))
+			{
+				worker_close_reader(worker);
+				continue;
+			}
+			return false;
+		}
+		if (worker->reader.nextSeq > published || worker_read_record(worker, published))
+		{
+			return true;
+		}
+
+		/* Cleanup may have dropped a segment after we began scanning it. */
+		if (!worker->reader.missingFile ||
+			(worker->context->groupOpen && !worker_commit(worker)))
+		{
+			return false;
+		}
+		worker_close_reader(worker);
+	}
+	return false;
+}
+
+
+/* Raise wants only after the group is closed, and keep checking stop and hold. */
+static bool
+worker_waits(ApplyWorker *worker, bool raise)
+{
+	bool waiting = false;
+	for (unsigned int i = 0; i < worker->assignment.waitCount; i++)
+	{
+		const SpoolAssignmentWait *wait = &worker->assignment.waits[i];
+		FollowWorkerProgress *other = &worker->specs->shared->workers[wait->worker];
+
+		if (shared_load(&other->progress) < wait->endLSN)
+		{
+			waiting = true;
+			if (raise)
+			{
+				shared_raise_want(other, wait->endLSN);
+			}
+		}
+	}
+	return waiting;
+}
+
+
+static bool
+worker_send(ApplyWorker *worker)
+{
+	StreamApplyContext *context = worker->context;
+	SpoolIndexRecord *record = &worker->reader.record;
+	ApplyTxnState state;
+
+	shared_store(&worker->progress->sendingSeq, record->seq);
+	if (!context->groupOpen && !stream_apply_spool_group_open(context))
+	{
+		return false;
+	}
+
+	stream_apply_txn_init(&state, context, record->xid, record->endLSN);
+	bool applied = stream_spool_statements(worker->specs, &worker->reader,
+										   &stream_apply_spool_stmt, &state);
+	if (!stream_apply_txn_end(&state, applied || state.degrade) || state.rolledBack)
+	{
+		return false;
+	}
+	shared_store(&worker->progress->sendingSeq, 0);
+	worker->lastSent = feGetCurrentTimestamp();
+	worker->hasRecord = false;
+
+	if (state.degrade)
+	{
+		context->groupBreakLSN = record->endLSN;
+		bool settled = context->groupOpen ? worker_commit(worker) :
+					   pgsql_sync_pipeline(&context->applyPgConn);
+
+		/* An earlier member may have been rolled back with this TRUNCATE. */
+		worker_close_reader(worker);
+		return settled;
+	}
+	return true;
+}
+
+
+static void
+worker_pause(ApplyWorker *worker, bool waiting)
+{
+	int64_t start = feGetCurrentTimestamp();
+	pg_usleep(1000L);
+	double elapsed = (feGetCurrentTimestamp() - start) / 1000000.0;
+	if (waiting)
+	{
+		worker->waitSeconds += elapsed;
+	}
+	else
+	{
+		worker->idleSeconds += elapsed;
+	}
+}
+
+
+static bool
+worker_loop(ApplyWorker *worker)
+{
+	StreamApplyContext *context = worker->context;
+	FollowShared *shared = worker->specs->shared;
+	ApplyGroupLimits limits = apply_group_limits();
+
+	for (;;)
+	{
+		if (getppid() != worker->parent)
+		{
+			log_error("Parent process %d exited during apply", worker->parent);
+			return false;
+		}
+		bool stopping = stream_apply_stopping() || shared_load(&shared->stop) != 0;
+		bool go = shared_load(&shared->go) != 0;
+		if (!stopping && go && shared_load(&shared->holdGeneration) == 0 &&
+			!worker->hasRecord && !worker_next_record(worker))
+		{
+			return false;
+		}
+
+		bool own = worker->hasRecord && worker->assignment.worker == worker->index;
+		WorkerDecision decision = {
+			.stopping = stopping || stream_apply_stopping() || shared_load(
+				&shared->stop) != 0,
+			.go = go,
+			.groupOpen = context->groupOpen,
+			.groupLimit = context->groupTxns >= limits.txns ||
+						  context->groupRows >= limits.rows ||
+						  feGetCurrentTimestamp() - context->groupStart >= limits.ms *
+						  1000LL ||
+						  (own && worker->assignment.endLSN == context->groupBreakLSN),
+			.hasRecord = worker->hasRecord,
+			.assignedElsewhere = worker->hasRecord && !own,
+			.waiting = own && worker_waits(worker, false),
+			.holdGeneration = shared_load(&shared->holdGeneration),
+			.acknowledgedHold = shared_load(&worker->progress->holdGeneration),
+			.seq = worker->assignment.seq,
+			.endLSN = worker->assignment.endLSN,
+			.origin = context->previousLSN,
+			.want = shared_load(&worker->progress->want),
+			.lastSent = context->groupCursorLSN,
+			.cut = shared_load(&shared->cut)
+		};
+		if (!decision.stopping && decision.go && decision.holdGeneration == 0 &&
+			!decision.groupOpen &&
+			feGetCurrentTimestamp() - worker->lastSent >= APPLY_SPOOL_IDLE_PING_MS *
+			1000LL)
+		{
+			if (!stream_apply_spool_ping(context))
+			{
+				return false;
+			}
+			worker->lastSent = feGetCurrentTimestamp();
+			continue;
+		}
+		WorkerAction action = worker_next_action(&decision);
+
+		switch (action)
+		{
+			case WORKER_STOP:
+			{
+				return true;
+			}
+
+			case WORKER_FORCE_COMMIT:
+			case WORKER_COMMIT:
+			{
+				if (!worker_commit(worker))
+				{
+					return false;
+				}
+				worker->forcedCommits += action == WORKER_FORCE_COMMIT;
+				break;
+			}
+
+			case WORKER_ACK_HOLD:
+			{
+				shared_store(&worker->progress->holdGeneration, decision.holdGeneration);
+				break;
+			}
+
+			case WORKER_SKIP:
+			{
+				worker->hasRecord = false;
+				break;
+			}
+
+			case WORKER_SEND:
+			{
+				if (!worker_send(worker))
+				{
+					return false;
+				}
+				break;
+			}
+
+			case WORKER_WAIT:
+			case WORKER_IDLE:
+			{
+				if (action == WORKER_WAIT)
+				{
+					(void) worker_waits(worker, true);
+				}
+				worker_pause(worker, action == WORKER_WAIT);
+				break;
+			}
+		}
+	}
+}
+
+
+/* The fork caller must set the parent death signal on Linux before entering. */
+bool
+stream_apply_worker(StreamSpecs *specs, unsigned int index,
+					const char *origin, pid_t parent)
+{
+	if (specs->shared == NULL || specs->sourceDB == NULL ||
+		specs->sourceDB->db != NULL || specs->connStrings == NULL ||
+		specs->walWorkers < 2 || specs->walWorkers > MAX_WAL_WORKERS ||
+		index >= (unsigned int) specs->walWorkers || origin == NULL ||
+		*origin == '\0' || strlen(origin) >= NAMEDATALEN || getppid() != parent)
+	{
+		log_error("Invalid single-slot apply worker setup");
+		return false;
+	}
+
+	StreamApplyContext context = {
+		.paths = specs->paths, .connStrings = specs->connStrings,
+		.logSQL = specs->logSQL, .rawSpool = true, .parallelWorker = true
+	};
+	strlcpy(context.origin, origin, sizeof(context.origin));
+	ApplyWorker worker = {
+		.specs = specs, .context = &context, .progress = &specs->shared->workers[index],
+		.index = index, .parent = parent, .assignments = { .fd = -1 }
+	};
+
+	bool cached = catalog_open_readonly(specs->sourceDB) && stream_transform_caches_init(
+		specs);
+	bool closed = catalog_close(specs->sourceDB);
+	bool ready = cached && closed && stream_apply_spool_connect(&context) &&
+				 stream_apply_load_target_relkinds(&context);
+	if (ready && context.previousLSN == InvalidXLogRecPtr)
+	{
+		log_error("Replication origin \"%s\" has no initial position", origin);
+		ready = false;
+	}
+	worker.lastSent = feGetCurrentTimestamp();
+	bool success = ready && pgsql_enable_pipeline_mode(&context.applyPgConn) &&
+				   shared_publish(worker.progress, context.previousLSN) && worker_loop(
+		&worker);
+
+	worker_close_reader(&worker);
+	shared_store(&worker.progress->sendingSeq, 0);
+	(void) stream_apply_cleanup(&context);
+	log_info("Worker stats: worker=%u target_commits=%" PRIu64 " idle_s=%.6f "
+															   "wait_s=%.6f forced_commits=%"
+			 PRIu64,
+			 index, context.groupsCommitted, worker.idleSeconds,
+			 worker.waitSeconds, worker.forcedCommits);
 	return success;
 }
 
@@ -2090,12 +2568,12 @@ stream_apply_group_rollback(StreamApplyContext *context)
 
 
 /*
- * stream_apply_group_close commits the open group with the origin at the last
+ * stream_apply_group_commit commits the open group with the origin at the last
  * member's commit LSN. A refused COMMIT rewinds the origin to previousLSN, the
  * LSN before the group, and none of the group's rows stay on the target.
  */
 static bool
-stream_apply_group_close(StreamApplyContext *context, PipelineStateEntry *current)
+stream_apply_group_commit(StreamApplyContext *context)
 {
 	log_debug("COMMIT %d transactions, xid %u to %u, LSN %X/%X",
 			  context->groupTxns,
@@ -2124,6 +2602,17 @@ stream_apply_group_close(StreamApplyContext *context, PipelineStateEntry *curren
 	context->previousLSN = context->groupCursorLSN;
 	context->groupsCommitted++;
 	context->groupedTxnsCommitted += context->groupTxns;
+	return true;
+}
+
+
+static bool
+stream_apply_group_close(StreamApplyContext *context, PipelineStateEntry *current)
+{
+	if (!stream_apply_group_commit(context))
+	{
+		return false;
+	}
 
 	/* the transform may have recorded a later transaction since */
 	if (current->last_txn_end_lsn == context->previousLSN)
@@ -2476,6 +2965,12 @@ stream_apply_truncate(StreamApplyContext *context, const char *sql)
 			if (isOnly &&
 				!pgsql_get_table_relkind(&(context->controlPgConn), name, &relkind))
 			{
+				if (context->parallelWorker)
+				{
+					free(name);
+					destroyPQExpBuffer(buf);
+					return false;
+				}
 				log_warn("Could not resolve relkind for replicated "
 						 "TRUNCATE on \"%s\"; replaying as TRUNCATE ONLY. "
 						 "If the target is partitioned, Postgres will "
@@ -2486,6 +2981,7 @@ stream_apply_truncate(StreamApplyContext *context, const char *sql)
 			appendPQExpBuffer(buf, "%s%s",
 							  isOnly && relkind != 'p' ? only : "",
 							  name);
+			free(name);
 
 			if (*p != ',')
 			{
@@ -4251,22 +4747,18 @@ setupReplicationOrigin(StreamApplyContext *context)
 
 
 /*
- * stream_apply_spool_session prepares the target for a worker that applies
+ * stream_apply_spool_connect prepares the target for a worker that applies
  * from the raw spool: the two connections, every session setting a group
  * needs, the replication origin, and the position the target committed.
  *
  * The order carries the exactly-once rules of the design. A successful origin
  * acquire proves that the backend of the previous run is gone and that its
- * last commit is settled, so the flushed origin is read after it and not
- * before. An origin below the stored position means the target lost commits
- * that this work directory may no longer hold, and the start is refused.
+ * last commit is settled, so the flushed origin is read after it.
  */
 static bool
-stream_apply_spool_session(StreamApplyContext *context)
+stream_apply_spool_connect(StreamApplyContext *context)
 {
 	PGSQL *applyPgConn = &(context->applyPgConn);
-	CopyDBSentinel sentinel = { 0 };
-	uint64_t originLSN = InvalidXLogRecPtr;
 	uint32_t oid = 0;
 
 	/* the control connection answers what the pipeline cannot: a relkind */
@@ -4338,12 +4830,22 @@ stream_apply_spool_session(StreamApplyContext *context)
 		pg_usleep(100 * 1000);
 	}
 
-	if (!pgsql_replication_origin_progress(applyPgConn, context->origin, true,
-										   &originLSN))
+	return pgsql_replication_origin_progress(applyPgConn, context->origin, true,
+											 &context->previousLSN);
+}
+
+
+/* Only the one-worker path reads and writes the sentinel during setup. */
+static bool
+stream_apply_spool_session(StreamApplyContext *context)
+{
+	CopyDBSentinel sentinel = { 0 };
+	if (!stream_apply_spool_connect(context))
 	{
 		/* errors have already been logged */
 		return false;
 	}
+	uint64_t originLSN = context->previousLSN;
 
 	if (!sentinel_get(context->sourceDB, &sentinel))
 	{
@@ -4361,8 +4863,6 @@ stream_apply_spool_session(StreamApplyContext *context)
 				  LSN_FORMAT_ARGS(sentinel.replay_lsn));
 		return false;
 	}
-
-	context->previousLSN = originLSN;
 
 	/* segment cleanup reads the stored position, so a failed write ends here */
 	if (!stream_apply_store_lsn(context, originLSN, &sentinel))
@@ -4383,7 +4883,7 @@ stream_apply_spool_session(StreamApplyContext *context)
 	 * Enter into pipeline mode, SQL statements which expects sync responses
 	 * are not allowed in this connection anymore.
 	 */
-	return pgsql_enable_pipeline_mode(applyPgConn);
+	return pgsql_enable_pipeline_mode(&context->applyPgConn);
 }
 
 

@@ -649,6 +649,7 @@ typedef struct StreamApplyContext
 	bool transactionInProgress;
 	bool logSQL;
 	bool rawSpool;              /* apply from the raw spool, in commit groups */
+	bool parallelWorker;
 
 	PreparedStmt *preparedStmt;
 
@@ -964,6 +965,8 @@ bool stream_endpos_done_before(DatabaseCatalog *sourceDB, bool rawSpool,
 bool stream_apply_catchup(StreamSpecs *specs);
 bool stream_apply_replaydb(StreamSpecs *specs, StreamApplyContext *context);
 bool stream_apply_spool(StreamSpecs *specs, StreamApplyContext *context);
+bool stream_apply_worker(StreamSpecs *specs, unsigned int index,
+						 const char *origin, pid_t parent);
 bool stream_apply_spool_open_reader(StreamApplyContext *context,
 									struct SpoolReader *reader, bool *opened);
 bool stream_apply_prepared(StreamApplyContext *context, uint32_t hash,

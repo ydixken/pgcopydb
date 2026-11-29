@@ -256,6 +256,8 @@ typedef struct SpoolReader
 	uint64_t nextSeq;           /* of the next record, which names the next segment */
 	char indexFilename[MAXPGPATH];
 	int indexFd;
+	bool missingFile;           /* an index or segment vanished during this read */
+	bool missingPrefix;         /* the first retained index starts after the requested prefix */
 	uint64_t indexOffset;       /* of the next record to read from the file */
 	SpoolIndexRecord chunk[SPOOL_READER_CHUNK];
 	int chunkCount;

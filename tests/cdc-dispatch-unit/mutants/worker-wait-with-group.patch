@@ -1,0 +1,12 @@
+# check: commit the open group before waiting for progress
+--- a/src/bin/pgcopydb/ld_apply.c
++++ b/src/bin/pgcopydb/ld_apply.c
+@@ -698,7 +698,7 @@
+ 	}
+ 	if (state->waiting)
+ 	{
+-		return state->groupOpen ? WORKER_COMMIT : WORKER_WAIT;
++		return WORKER_WAIT;
+ 	}
+ 	return WORKER_SEND;
+ }

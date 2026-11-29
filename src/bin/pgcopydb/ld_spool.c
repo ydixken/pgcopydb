@@ -3192,6 +3192,7 @@ spool_reader_switch(SpoolReader *reader, uint64_t seq)
 
 	if (reader->indexFd < 0 || frames->fd < 0)
 	{
+		reader->missingFile = errno == ENOENT;
 		log_error("Failed to open spool file \"%s\": %m",
 				  reader->indexFd < 0 ? reader->indexFilename : frames->filename);
 		return false;
@@ -3379,6 +3380,7 @@ spool_reader_open(SpoolReader *reader, const char *dirname, uint64_t after)
 
 		if (fd < 0)
 		{
+			reader->missingFile = errno == ENOENT;
 			log_error("Failed to open spool file \"%s\": %m", path);
 			opened = false;
 			break;
@@ -3411,6 +3413,7 @@ spool_reader_open(SpoolReader *reader, const char *dirname, uint64_t after)
 	termPQExpBuffer(&indexes);
 
 	/* below the header of every segment, as after cleanup: the first one */
+	reader->missingPrefix = count > 0 && start == 0;
 	return opened &&
 		   (count == 0 || spool_reader_switch(reader, start > 0 ? start : first));
 }
@@ -3426,6 +3429,7 @@ spool_reader_next(SpoolReader *reader, bool *found)
 	uint64_t later = 0;         /* the highest segment, at the last scan */
 
 	*found = false;
+	reader->missingFile = false;
 
 	for (;;)
 	{
@@ -3478,6 +3482,9 @@ spool_reader_next(SpoolReader *reader, bool *found)
 						  "sequence number %" PRIu64 ", and segment %016" PRIX64
 						  " after it exists",
 						  reader->dirname, reader->nextSeq, later);
+				reader->missingFile = reader->segment > 0 &&
+									  access(reader->indexFilename, F_OK) < 0 && errno ==
+									  ENOENT;
 				return false;
 			}
 

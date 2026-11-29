@@ -15,7 +15,7 @@ for obj in *.o; do
     test "${obj}" = main.o || objs+=("${obj}")
 done
 
-names=(dispatch facts keys map assign log)
+names=(dispatch facts keys map assign log worker worker-integration)
 "${cc[@]}" -Dmain=pgcopydb_main -Wno-missing-prototypes -c main.c -o /tmp/main.o
 for name in "${names[@]}"; do
     "${cc[@]}" -I. -c "${here}/${name}.c" -o "/tmp/${name}.o"

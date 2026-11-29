@@ -1,0 +1,12 @@
+# check: skip compares commit LSN with the origin
+--- a/src/bin/pgcopydb/ld_apply.c
++++ b/src/bin/pgcopydb/ld_apply.c
+@@ -689,7 +689,7 @@
+ 		return WORKER_IDLE;
+ 	}
+ 	if (state->hasRecord &&
+-		(state->assignedElsewhere || state->endLSN <= state->origin))
++		(state->assignedElsewhere || state->seq <= state->origin))
+ 	{
+ 		return WORKER_SKIP;
+ 	}

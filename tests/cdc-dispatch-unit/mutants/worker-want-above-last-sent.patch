@@ -1,0 +1,13 @@
+# check: commit on a want above the last sent transaction
+--- a/src/bin/pgcopydb/ld_apply.c
++++ b/src/bin/pgcopydb/ld_apply.c
+@@ -671,7 +671,8 @@
+ 		return WORKER_STOP;
+ 	}
+ 	if (state->groupOpen &&
+-		(state->holdGeneration != 0 || state->want > state->origin))
++		(state->holdGeneration != 0 ||
++		 (state->want > state->origin && state->want <= state->lastSent)))
+ 	{
+ 		return WORKER_FORCE_COMMIT;
+ 	}
