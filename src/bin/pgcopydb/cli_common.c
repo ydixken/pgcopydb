@@ -12,6 +12,7 @@
 #include <inttypes.h>
 #include <getopt.h>
 #include <signal.h>
+#include <sys/stat.h>
 
 #include "commandline.h"
 
@@ -22,6 +23,7 @@
 #include "copydb.h"
 #include "env_utils.h"
 #include "file_utils.h"
+#include "ld_stream.h"
 #include "log.h"
 #include "parsing_utils.h"
 #include "string_utils.h"
@@ -602,15 +604,6 @@ cli_validate_wal_workers(CopyDBOptions *options)
 					  "with --wal-high-traffic-tables");
 			return false;
 		}
-
-		/* shortcut: one worker until the dispatcher lands, then this goes */
-		if (n > 1)
-		{
-			log_fatal("Option --follow-mode performance requires "
-					  "--wal-workers 1, found --wal-workers %d",
-					  n);
-			return false;
-		}
 	}
 
 	if (n > 1)
@@ -687,6 +680,8 @@ cli_validate_wal_workers(CopyDBOptions *options)
 bool
 cli_read_previous_options(CopyDBOptions *options, CopyFilePaths *cfPaths)
 {
+	bool readOrigin = IS_EMPTY_STRING_BUFFER(options->origin) &&
+					  !file_exists(cfPaths->cdc.originfile);
 	struct optFromFile
 	{
 		char *filename;
@@ -777,7 +772,8 @@ cli_read_previous_options(CopyDBOptions *options, CopyFilePaths *cfPaths)
 	 * includes information for both --slot-name and --plugin option, and more.
 	 */
 	DatabaseCatalog sourceCatalog = { 0 };
-	bool slotExists = catalog_open_for_slot(cfPaths->sdbfile, &sourceCatalog);
+	bool slotExists = !options->restart &&
+					  catalog_open_for_slot(cfPaths->sdbfile, &sourceCatalog);
 
 	if (options->restart || !slotExists)
 	{
@@ -805,6 +801,20 @@ cli_read_previous_options(CopyDBOptions *options, CopyFilePaths *cfPaths)
 			/* errors have already been logged */
 			(void) catalog_close(&sourceCatalog);
 			return false;
+		}
+
+		if (readOrigin)
+		{
+			ReplicationCleanup owner = { 0 };
+			if (!catalog_read_cleanup(&sourceCatalog, &owner))
+			{
+				(void) catalog_close(&sourceCatalog);
+				return false;
+			}
+			if (owner.state == CLEANUP_OWNED)
+			{
+				strlcpy(options->origin, owner.origin, sizeof(options->origin));
+			}
 		}
 
 		(void) catalog_close(&sourceCatalog);
@@ -1712,12 +1722,52 @@ cli_prepare_pguris(ConnStrings *connStrings)
 }
 
 
+static bool
+cli_cleanup_before_restart(CopyDataSpec *copySpecs)
+{
+	CopyFilePaths *paths = &copySpecs->cfPaths;
+	DatabaseCatalog *catalog = &copySpecs->catalogs.source;
+	struct stat st;
+	if (!copydb_lock_workdir(paths, WORKDIR_RESTART, true) ||
+		!copydb_create_pidfile(paths->pidfile, getpid(), false))
+	{
+		return false;
+	}
+	if (lstat(paths->sdbfile, &st) < 0)
+	{
+		if (errno == ENOENT)
+		{
+			int work = pg_check_dir(paths->topdir);
+			int cdc = pg_check_dir(paths->cdc.dir);
+			if ((work == 0 || work == 1) && (cdc == 0 || cdc == 1))
+			{
+				return true;
+			}
+		}
+		log_error("Refusing to restart: the previous work directory has no readable "
+				  "source catalog. Run stream cleanup with the original names "
+				  "and start in a fresh work directory.");
+		return false;
+	}
+
+	if (!catalog_open_for_slot(paths->sdbfile, catalog))
+	{
+		return false;
+	}
+
+	bool ok = stream_cleanup_databases(copySpecs, NULL, NULL);
+	bool closed = catalog_close(catalog);
+	return ok && closed;
+}
+
+
 /*
  * cli_copy_prepare_specs initializes our internal data structure that are used
  * to drive the operations.
  */
 void
-cli_copy_prepare_specs(CopyDataSpec *copySpecs, CopyDataSection section)
+cli_copy_prepare_specs(CopyDataSpec *copySpecs, CopyDataSection section, bool
+					   cleanupRestart)
 {
 	PostgresPaths *pgPaths = &(copySpecs->pgPaths);
 
@@ -1755,15 +1805,8 @@ cli_copy_prepare_specs(CopyDataSpec *copySpecs, CopyDataSection section)
 		service = false;
 	}
 
-	if (!copydb_init_workdir(copySpecs,
-							 dir,
-							 service,
-							 serviceName,
-							 copyDBoptions.restart,
-							 copyDBoptions.resume,
-							 createWorkDir))
+	if (!copydb_prepare_filepaths(&copySpecs->cfPaths, dir, serviceName))
 	{
-		/* errors have already been logged */
 		exit(EXIT_CODE_INTERNAL_ERROR);
 	}
 
@@ -1795,5 +1838,22 @@ cli_copy_prepare_specs(CopyDataSpec *copySpecs, CopyDataSection section)
 					  filename);
 			exit(EXIT_CODE_BAD_ARGS);
 		}
+	}
+
+	if (cleanupRestart && !cli_cleanup_before_restart(copySpecs))
+	{
+		exit(EXIT_CODE_INTERNAL_ERROR);
+	}
+
+	if (!copydb_init_workdir(copySpecs,
+							 dir,
+							 service,
+							 serviceName,
+							 copyDBoptions.restart,
+							 copyDBoptions.resume,
+							 createWorkDir))
+	{
+		/* errors have already been logged */
+		exit(EXIT_CODE_INTERNAL_ERROR);
 	}
 }

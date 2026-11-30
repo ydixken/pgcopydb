@@ -2708,6 +2708,66 @@ stream_check_retained_origins(CopyDataSpec *copySpecs, StreamSpecs *streamSpecs)
 }
 
 
+bool
+stream_check_cleanup_state(DatabaseCatalog *catalog, ReplicationCleanup *owner)
+{
+	if (!catalog_read_cleanup(catalog, owner))
+	{
+		return false;
+	}
+	if (owner->state == CLEANUP_IN_PROGRESS)
+	{
+		log_error("Replication cleanup was interrupted. Inspect the remaining "
+				  "objects on the original databases and start in a fresh work directory.");
+		return false;
+	}
+	if (owner->state == CLEANUP_COMPLETE)
+	{
+		log_error("Replication cleanup has completed. Start over with --restart.");
+		return false;
+	}
+	return true;
+}
+
+
+static bool
+stream_record_origin(CopyDataSpec *copySpecs, StreamSpecs *streamSpecs,
+					 ReplicationCleanup *owner)
+{
+	IdentifySystem *system = &copySpecs->sourceSnapshot.stream.system;
+	PGSQL src = { 0 };
+	if (!pgsql_init(&src, copySpecs->connStrings.source_pguri, PGSQL_CONN_SOURCE) ||
+		!pgsql_begin(&src) || !pgsql_database_identity(&src, owner->source))
+	{
+		pgsql_finish(&src);
+		return false;
+	}
+
+	/* Match this SQL session to the replication session that created the slot. */
+	char prefix[NAMEDATALEN];
+	sformat(prefix, sizeof(prefix), "%" PRIu64 "/", system->identifier);
+	if (system->identifier == 0 || !streq(PQdb(src.connection), system->dbname) ||
+		strncmp(owner->source, prefix, strlen(prefix)) != 0)
+	{
+		owner->source[0] = '\0';
+	}
+	if (!pgsql_commit(&src))
+	{
+		return false;
+	}
+	owner->lsn = streamSpecs->slot.lsn;
+	owner->workers = Max(1, streamSpecs->walWorkers);
+	owner->performance = stream_uses_raw_spool(streamSpecs);
+	strlcpy(owner->slot, streamSpecs->slot.slotName, sizeof(owner->slot));
+	strlcpy(owner->origin, streamSpecs->origin, sizeof(owner->origin));
+	return catalog_record_cleanup_owner(streamSpecs->sourceDB, owner);
+}
+
+
+static bool stream_create_origin(PGSQL *dst, bool resume, char *nodeName,
+								 uint64_t startpos, bool *created);
+
+
 /*
  * A retained single-slot run needs the original worker origins to distinguish
  * applied transactions from pending ones.
@@ -2716,6 +2776,17 @@ bool
 stream_setup_databases(CopyDataSpec *copySpecs, StreamSpecs *streamSpecs)
 {
 	ReplicationSlot *slot = &(streamSpecs->slot);
+
+	ReplicationCleanup owner = { 0 };
+	if (!stream_check_cleanup_state(streamSpecs->sourceDB, &owner))
+	{
+		return false;
+	}
+	if (owner.state == CLEANUP_OWNED && !streq(owner.origin, streamSpecs->origin))
+	{
+		log_error("The recorded replication origin differs from --origin");
+		return false;
+	}
 
 	if (stream_uses_raw_spool(streamSpecs) && streamSpecs->walWorkers > 1 &&
 		!copySpecs->sourceSnapshot.exportedCreateSlotSnapshot)
@@ -2730,27 +2801,34 @@ stream_setup_databases(CopyDataSpec *copySpecs, StreamSpecs *streamSpecs)
 		return false;
 	}
 
-	if (!stream_create_origin(copySpecs, streamSpecs->origin, slot->lsn))
+	PGSQL dst = { 0 };
+	bool fresh = copySpecs->sourceSnapshot.exportedCreateSlotSnapshot;
+	if (!pgsql_init(&dst, copySpecs->connStrings.target_pguri, PGSQL_CONN_TARGET) ||
+		!pgsql_begin(&dst) || (fresh && !pgsql_database_identity(&dst, owner.target)))
 	{
-		/* errors have already been logged */
+		pgsql_finish(&dst);
+		return false;
+	}
+	bool created = false;
+	bool ok = stream_create_origin(&dst, copySpecs->resume, streamSpecs->origin,
+								   slot->lsn, &created);
+	bool allCreated = created;
+	for (int k = 1; ok && k < streamSpecs->walWorkers; k++)
+	{
+		char workerOrigin[NAMEDATALEN] = { 0 };
+		sformat(workerOrigin, sizeof(workerOrigin), "%s_w%d", streamSpecs->origin, k);
+		ok = stream_create_origin(&dst, copySpecs->resume, workerOrigin,
+								  slot->lsn, &created);
+		allCreated = allCreated && created;
+	}
+	if (!ok || !pgsql_commit(&dst))
+	{
+		pgsql_finish(&dst);
 		return false;
 	}
 
-	for (int k = 1; k < streamSpecs->walWorkers; k++)
-	{
-		char workerOrigin[NAMEDATALEN] = { 0 };
-
-		sformat(workerOrigin, sizeof(workerOrigin), "%s_w%d",
-				streamSpecs->origin, k);
-
-		if (!stream_create_origin(copySpecs, workerOrigin, slot->lsn))
-		{
-			/* errors have already been logged */
-			return false;
-		}
-	}
-
-	return true;
+	/* A standalone setup can create fewer origins than a retained catalog lists. */
+	return !allCreated || !fresh || stream_record_origin(copySpecs, streamSpecs, &owner);
 }
 
 
@@ -2781,8 +2859,8 @@ stream_add_wal_worker_publication(void *ctx, WalWorkerTable *table)
  * that matches the base slot name.
  */
 static bool
-stream_cleanup_wal_workers(PGSQL *src, DatabaseCatalog *sourceDB,
-						   const char *slotName, int workers)
+stream_cleanup_wal_workers(PGSQL *src, const char *slotName, int workers,
+						   const char *publications)
 {
 	if (workers == 0)
 	{
@@ -2803,133 +2881,95 @@ stream_cleanup_wal_workers(PGSQL *src, DatabaseCatalog *sourceDB,
 		}
 	}
 
-	WalWorkerPublicationNames context = {
-		.slotName = slotName,
-		.names = createPQExpBuffer()
-	};
-
-	if (context.names == NULL)
-	{
-		log_error(ALLOCATION_FAILED_ERROR);
-		return false;
-	}
-
-	bool success =
-		catalog_iter_wal_worker_table(sourceDB,
-									  &context,
-									  &stream_add_wal_worker_publication) &&
-		(context.names->len == 0 ||
-		 pgsql_drop_wal_worker_publications(src, slotName,
-											context.names->data));
-
-	destroyPQExpBuffer(context.names);
-
-	return success;
+	return publications == NULL || publications[0] == '\0' ||
+		   pgsql_drop_wal_worker_publications(src, slotName, publications);
 }
 
 
-/*
- * stream_cleanup_source_database cleans up the source database and the target
- * database.
- */
-bool
-stream_cleanup_databases(CopyDataSpec *copySpecs, char *slotName, char *origin)
+static bool
+stream_drop_replication_setup(CopyDataSpec *copySpecs, PGSQL *src, PGSQL *dst,
+							  ReplicationSlot *slot,
+							  char *slotName, char *origin, int workers, bool sweep,
+							  bool performance, bool legacyCleanup, const
+							  char *publications)
 {
-	PGSQL src = { 0 };
-	PGSQL dst = { 0 };
-	DatabaseCatalog *sourceDB = &(copySpecs->catalogs.source);
-	ReplicationSlot slot = { 0 };
-	char highTraffic[WAL_HIGH_TRAFFIC_TABLES_BUFSIZE] = { 0 };
-	int workers = 0;
-	bool found = false;
-
-	/* a failed read must not pass for a catalog without a slot row */
-	if (sourceDB->db != NULL &&
-		!catalog_read_replication_slot(sourceDB, &slot))
-	{
-		log_error("Failed to read the replication slot from catalog \"%s\", "
-				  "nothing was cleaned up",
-				  sourceDB->dbfile);
-		return false;
-	}
-
-	if (sourceDB->db != NULL &&
-		!catalog_read_wal_worker_setup(sourceDB, &workers, highTraffic,
-									   sizeof(highTraffic), &found))
-	{
-		return false;
-	}
-
-	bool performance = found && streq(highTraffic, FOLLOW_MODE_PERFORMANCE_TAG);
-	bool sweep = !found && IS_EMPTY_STRING_BUFFER(slot.slotName);
-	if (performance && (workers < 1 || workers > MAX_WAL_WORKERS))
-	{
-		log_error("Invalid worker count %d in performance catalog \"%s\"",
-				  workers, sourceDB->dbfile);
-		return false;
-	}
-
-	/*
-	 * Cleanup the source database (replication slot, pgcopydb sentinel).
-	 */
-	if (!pgsql_init(&src, copySpecs->connStrings.source_pguri, PGSQL_CONN_SOURCE))
-	{
-		/* errors have already been logged */
-		return false;
-	}
-
-	if (!pgsql_begin(&src))
-	{
-		/* errors have already been logged */
-		return false;
-	}
-
-	if (!pgsql_drop_replication_slot(&src, slotName))
+	if (!pgsql_drop_replication_slot(src, slotName))
 	{
 		log_error("Failed to drop replication slot \"%s\"", slotName);
 		return false;
 	}
 
 	/*
-	 * If we auto-created a pgoutput publication, drop it now. The slot
-	 * metadata read from the source catalog has its name.
+	 * SQLite with multiple workers creates only per-table publications.
 	 */
-	if (slot.publicationAutoManaged &&
-		!IS_EMPTY_STRING_BUFFER(slot.publicationName))
+	if ((performance || workers == 1) && slot->publicationAutoManaged &&
+		!IS_EMPTY_STRING_BUFFER(slot->publicationName) &&
+		!pgsql_drop_publication(src, slot->publicationName))
 	{
-		PGSQL pubconn = { 0 };
-		if (pgsql_init(&pubconn,
-					   copySpecs->connStrings.source_pguri,
-					   PGSQL_CONN_SOURCE))
-		{
-			(void) pgsql_drop_publication(&pubconn, slot.publicationName);
-			(void) pgsql_finish(&pubconn);
-		}
+		return false;
 	}
 
 	/*
 	 * Only SQLite workers own per-worker slots and per-table publications.
 	 * A lost legacy catalog falls back to the name pattern.
 	 */
-	if (!performance && (found || sweep) &&
-		!stream_cleanup_wal_workers(&src, sourceDB, slotName,
-									found ? workers : 0))
+	if (!performance && (workers > 1 || sweep) &&
+		!stream_cleanup_wal_workers(src, slotName, sweep ? 0 : workers, publications))
 	{
 		/* errors have already been logged */
 		return false;
 	}
 
-	log_info("Removing schema pgcopydb and its objects");
+	if (legacyCleanup)
+	{
+		log_info("Removing schema pgcopydb and its objects");
+		if (!pgsql_execute(src, "drop schema if exists pgcopydb cascade"))
+		{
+			return false;
+		}
+	}
+	else
+	{
+		log_info(
+			"Removing schema pgcopydb is unnecessary for this run's local SQLite catalog");
+	}
 
-	if (!pgsql_execute(&src, "drop schema if exists pgcopydb cascade"))
+	if (!pgsql_commit(src))
 	{
 		/* errors have already been logged */
 		return false;
 	}
 
-	if (!pgsql_commit(&src))
+	/*
+	 * Now cleanup the target database (replication origin).
+	 */
+	if (!pgsql_replication_origin_drop(dst, origin))
 	{
-		/* errors have already been logged */
+		log_error("Failed to drop replication origin \"%s\"", origin);
+		return false;
+	}
+
+	for (int k = 1; k < workers; k++)
+	{
+		char workerOrigin[NAMEDATALEN] = { 0 };
+
+		sformat(workerOrigin, sizeof(workerOrigin), "%s_w%d", origin, k);
+
+		if (!pgsql_replication_origin_drop(dst, workerOrigin))
+		{
+			log_error("Failed to drop replication origin \"%s\"", workerOrigin);
+			return false;
+		}
+	}
+
+	if (sweep && !pgsql_drop_wal_worker_origins(dst, origin))
+	{
+		log_error("Failed to drop the replication origins of WAL workers");
+		return false;
+	}
+
+	if (!pgsql_commit(dst))
+	{
 		return false;
 	}
 
@@ -2947,67 +2987,144 @@ stream_cleanup_databases(CopyDataSpec *copySpecs, char *slotName, char *origin)
 		return false;
 	}
 
-	/*
-	 * Now cleanup the target database (replication origin).
-	 */
-	if (!pgsql_init(&dst, copySpecs->connStrings.target_pguri, PGSQL_CONN_TARGET))
+	return true;
+}
+
+
+/*
+ * A NULL slot requests automatic cleanup of the objects recorded by this run.
+ * Explicit cleanup can recover a legacy directory with the original names.
+ */
+bool
+stream_cleanup_databases(CopyDataSpec *copySpecs, char *slotName, char *origin)
+{
+	DatabaseCatalog *catalog = &copySpecs->catalogs.source;
+	ReplicationCleanup owner = { 0 };
+	ReplicationSlot slot = { 0 };
+	char tag[WAL_HIGH_TRAFFIC_TABLES_BUFSIZE] = { 0 };
+	bool found = false;
+	int workers = 1;
+	bool automatic = slotName == NULL;
+
+	if (catalog->db != NULL && !catalog_read_cleanup(catalog, &owner))
 	{
-		/* errors have already been logged */
+		return false;
+	}
+	if (owner.state == CLEANUP_COMPLETE)
+	{
+		log_info("Replication cleanup has already completed");
+		return true;
+	}
+	if (owner.state == CLEANUP_IN_PROGRESS)
+	{
+		log_error("Replication cleanup was interrupted. Inspect the remaining "
+				  "objects on the original databases and start in a fresh work directory.");
+		return false;
+	}
+	if (automatic && owner.state != CLEANUP_OWNED)
+	{
+		log_error("Refusing to restart: the catalog has no recorded cleanup owner. "
+				  "Run stream cleanup with the original names before starting over.");
 		return false;
 	}
 
-	if (!pgsql_replication_origin_drop(&dst, origin))
+	if (catalog->db != NULL &&
+		(!catalog_read_replication_slot(catalog, &slot) ||
+		 !catalog_read_wal_worker_setup(catalog, &workers, tag, sizeof(tag), &found)))
 	{
-		log_error("Failed to drop replication origin \"%s\"", origin);
+		log_error("Failed to read the replication slot from catalog \"%s\", "
+				  "nothing was cleaned up", catalog->dbfile);
+		return false;
+	}
+	bool performance = found && streq(tag, FOLLOW_MODE_PERFORMANCE_TAG);
+	bool sweep = !found && IS_EMPTY_STRING_BUFFER(slot.slotName);
+	if (found && (workers < 1 || workers > MAX_WAL_WORKERS))
+	{
+		log_error("Invalid worker count %d in %s catalog \"%s\"",
+				  workers, performance ? "performance" : "sqlite", catalog->dbfile);
 		return false;
 	}
 
-	for (int k = 1; found && k < workers; k++)
+	if (owner.state == CLEANUP_OWNED)
 	{
-		char workerOrigin[NAMEDATALEN] = { 0 };
-
-		sformat(workerOrigin, sizeof(workerOrigin), "%s_w%d", origin, k);
-
-		if (!pgsql_replication_origin_drop(&dst, workerOrigin))
+		if (!streq(slot.slotName, owner.slot) || slot.lsn != owner.lsn ||
+			workers != owner.workers || performance != owner.performance ||
+			(slot.publicationAutoManaged && !streq(slot.publicationName, owner.slot)) ||
+			(!automatic && (!streq(slotName, owner.slot) || !streq(origin,
+																   owner.origin))))
 		{
-			log_error("Failed to drop replication origin \"%s\"", workerOrigin);
+			log_error("The requested replication setup does not match the recorded "
+					  "source, target, names or worker topology; nothing was cleaned up");
+			return false;
+		}
+		slotName = owner.slot;
+		origin = owner.origin;
+	}
+
+	WalWorkerPublicationNames pubs = { .slotName = slotName };
+	if (!performance && found && workers > 1)
+	{
+		pubs.names = createPQExpBuffer();
+		if (pubs.names == NULL)
+		{
+			log_error(ALLOCATION_FAILED_ERROR);
+			return false;
+		}
+		if (!catalog_iter_wal_worker_table(catalog, &pubs,
+										   &stream_add_wal_worker_publication))
+		{
+			destroyPQExpBuffer(pubs.names);
 			return false;
 		}
 	}
 
-	if (sweep && !pgsql_drop_wal_worker_origins(&dst, origin))
+	PGSQL src = { 0 }, dst = { 0 };
+	bool ok = pgsql_init(&src, copySpecs->connStrings.source_pguri, PGSQL_CONN_SOURCE) &&
+			  pgsql_init(&dst, copySpecs->connStrings.target_pguri, PGSQL_CONN_TARGET) &&
+			  pgsql_begin(&src) && pgsql_begin(&dst);
+	if (ok && owner.state == CLEANUP_OWNED)
 	{
-		log_error("Failed to drop the replication origins of WAL workers");
-		return false;
+		char source[NAMEDATALEN] = { 0 }, target[NAMEDATALEN] = { 0 };
+		ok = pgsql_database_identity(&src, source) && pgsql_database_identity(&dst,
+																			  target);
+		if (ok && ((automatic && (owner.source[0] == '\0' || owner.target[0] == '\0')) ||
+				   (owner.source[0] != '\0' && !streq(source, owner.source)) ||
+				   (owner.target[0] != '\0' && !streq(target, owner.target))))
+		{
+			log_error("Cannot verify the recorded source and target database identities. "
+					  "Check both connections and permissions before cleanup.");
+			ok = false;
+		}
 	}
 
-	return true;
+	/* Both PostgreSQL transactions stay on the connections just checked. */
+	ok = ok && catalog_close(catalog) && catalog_init(catalog) &&
+		 catalog_start_cleanup(catalog) &&
+		 stream_drop_replication_setup(copySpecs, &src, &dst, &slot, slotName, origin,
+									   workers, sweep, performance,
+									   !automatic && owner.state == CLEANUP_UNRECORDED,
+									   pubs.names == NULL ? NULL : pubs.names->data) &&
+		 catalog_finish_cleanup(catalog);
+	pgsql_finish(&src);
+	pgsql_finish(&dst);
+	if (pubs.names != NULL)
+	{
+		destroyPQExpBuffer(pubs.names);
+	}
+	return ok;
 }
 
 
 /*
  * stream_create_origin creates a replication origin on the target database.
  */
-bool
-stream_create_origin(CopyDataSpec *copySpecs, char *nodeName, uint64_t startpos)
+static bool
+stream_create_origin(PGSQL *dst, bool resume, char *nodeName, uint64_t startpos,
+					 bool *created)
 {
-	PGSQL dst = { 0 };
-
-	if (!pgsql_init(&dst, copySpecs->connStrings.target_pguri, PGSQL_CONN_TARGET))
-	{
-		/* errors have already been logged */
-		return false;
-	}
-
-	if (!pgsql_begin(&dst))
-	{
-		/* errors have already been logged */
-		return false;
-	}
-
 	uint32_t oid = 0;
 
-	if (!pgsql_replication_origin_oid(&dst, nodeName, &oid))
+	if (!pgsql_replication_origin_oid(dst, nodeName, &oid))
 	{
 		/* errors have already been logged */
 		return false;
@@ -3015,7 +3132,7 @@ stream_create_origin(CopyDataSpec *copySpecs, char *nodeName, uint64_t startpos)
 
 	if (oid == 0)
 	{
-		if (!pgsql_replication_origin_create(&dst, nodeName))
+		if (!pgsql_replication_origin_create(dst, nodeName))
 		{
 			/* errors have already been logged */
 			return false;
@@ -3025,7 +3142,7 @@ stream_create_origin(CopyDataSpec *copySpecs, char *nodeName, uint64_t startpos)
 
 		sformat(startLSN, sizeof(startLSN), "%X/%X", LSN_FORMAT_ARGS(startpos));
 
-		if (!pgsql_replication_origin_advance(&dst, nodeName, startLSN))
+		if (!pgsql_replication_origin_advance(dst, nodeName, startLSN))
 		{
 			/* errors have already been logged */
 			return false;
@@ -3039,7 +3156,7 @@ stream_create_origin(CopyDataSpec *copySpecs, char *nodeName, uint64_t startpos)
 	{
 		uint64_t lsn = 0;
 
-		if (!pgsql_replication_origin_progress(&dst,
+		if (!pgsql_replication_origin_progress(dst,
 											   nodeName,
 											   true,
 											   &lsn))
@@ -3053,7 +3170,7 @@ stream_create_origin(CopyDataSpec *copySpecs, char *nodeName, uint64_t startpos)
 		 * used, and also when a --startpos has been given that matches exactly
 		 * the current tracked position.
 		 */
-		bool acceptTrackedLSN = copySpecs->resume || lsn == startpos;
+		bool acceptTrackedLSN = resume || lsn == startpos;
 
 		log_level(acceptTrackedLSN ? LOG_INFO : LOG_ERROR,
 				  "Replication origin \"%s\" already exists at LSN %X/%X",
@@ -3063,17 +3180,11 @@ stream_create_origin(CopyDataSpec *copySpecs, char *nodeName, uint64_t startpos)
 		if (!acceptTrackedLSN)
 		{
 			/* errors have already been logged */
-			pgsql_finish(&dst);
 			return false;
 		}
 	}
 
-	if (!pgsql_commit(&dst))
-	{
-		/* errors have already been logged */
-		return false;
-	}
-
+	*created = oid == 0;
 	return true;
 }
 

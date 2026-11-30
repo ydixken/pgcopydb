@@ -164,6 +164,7 @@ follow_setup_databases(CopyDataSpec *copySpecs, StreamSpecs *streamSpecs)
 	}
 
 	setupSpecs.sourceSnapshot = snapshot;
+	setupSpecs.sourceSnapshot.stream.system = copySpecs->sourceSnapshot.stream.system;
 
 	/*
 	 * Now create the replication slot and the pgcopydb sentinel table on
@@ -232,14 +233,15 @@ follow_reset_sequences(CopyDataSpec *copySpecs, StreamSpecs *streamSpecs)
 
 /*
  * follow_restore_fkeys creates the foreign keys that WAL workers keep off the
- * target once the run reached endpos, or logs that they are pending. With one
- * worker, post-data created them and it returns followed.
+ * target once a parallel SQLite run reached endpos, or logs that they are
+ * pending. Other runs created the constraints during post-data.
  */
 bool
 follow_restore_fkeys(CopyDataSpec *copySpecs, StreamSpecs *streamSpecs,
 					 bool followed)
 {
-	if (copySpecs->walWorkers <= 1)
+	if (copySpecs->walWorkers <= 1 ||
+		copySpecs->followMode == FOLLOW_MODE_PERFORMANCE)
 	{
 		return followed;
 	}
@@ -366,6 +368,12 @@ follow_get_sentinel(StreamSpecs *specs, CopyDBSentinel *sentinel, bool verbose)
 bool
 follow_main_loop(CopyDataSpec *copySpecs, StreamSpecs *streamSpecs)
 {
+	if (streamSpecs->walWorkers > 1 &&
+		streamSpecs->followMode == FOLLOW_MODE_PERFORMANCE)
+	{
+		return follow_supervise_single_slot(copySpecs, streamSpecs);
+	}
+
 	if (streamSpecs->walWorkers > 1)
 	{
 		return follow_supervise_workers(copySpecs, streamSpecs);
@@ -3863,16 +3871,21 @@ follow_check_setup(CopyDataSpec *copySpecs, CopyDBOptions *options, bool settleW
 	}
 	DatabaseCatalog readonly = { 0 };
 	DatabaseCatalog *catalog = &copySpecs->catalogs.source;
+
+	/* Standalone stream commands always use one origin. */
 	StreamSpecs specs = {
 		.sourceDB = &readonly, .slot = options->slot,
-		.followMode = options->followMode, .walWorkers = Max(1, options->walWorkers)
+		.followMode = options->followMode,
+		.walWorkers = settleWorkers ? Max(1, options->walWorkers) : 1
 	};
 	ReplicationSlot stored = { 0 };
 	bool raw = stream_uses_raw_spool(&specs);
 	bool parallel = settleWorkers && raw && specs.walWorkers > 1;
 	if (file_exists(catalog->dbfile))
 	{
+		ReplicationCleanup owner = { 0 };
 		bool ok = follow_single_slot_readonly(catalog, &readonly) &&
+				  stream_check_cleanup_state(&readonly, &owner) &&
 				  copydb_check_cdc_layout(&specs) &&
 				  (!raw || follow_single_slot_setup_matches(&specs, false)) &&
 				  (!parallel || catalog_read_replication_slot(&readonly, &stored));

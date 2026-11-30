@@ -197,17 +197,42 @@ snapshot, even with ``--not-consistent``.
 Resuming with a follow mode
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-A work directory records its follow mode, and every command that receives or applies refuses one of the other mode before it writes anything.
-The command exits with code 3, and its error starts with ``Refusing the work directory:``.
+A command that resumes receiving or applying changes checks the requested follow mode against the mode recorded in the work directory before it writes.
+On a mismatch, the command exits with code 3 and reports ``Refusing the work directory:``.
 Do not confuse it with ``Refusing to resume the copy:`` above, which is about a re-used slot and not about the mode.
 A directory that a pgcopydb without follow modes wrote has no record, so it reads as ``sqlite`` and resumes unchanged.
 The remedy is to resume with the mode the directory was started with.
-To change the mode, run ``pgcopydb stream cleanup`` with the same ``--dir``, ``--slot-name`` and ``--origin``, then start over with ``--restart``: the two modes share no spool, so there is nothing to convert.
+To change the mode, :ref:`start the follow run over <restarting_follow>`.
+Each mode uses its own CDC storage format.
+
+.. _restarting_follow:
+
+Starting a follow run over
+^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Stop the existing run before reusing its work directory.
+If pgcopydb reports ``Work directory is in use``, wait for the other command in that directory to finish.
+
+For a single database, ``pgcopydb clone --follow --restart`` can remove the previous replication setup before replacing the work directory.
+Automatic cleanup requires the original source and target databases and a catalog that records the slot, origin and worker topology created by the previous run.
+The roles must be able to execute ``pg_control_system()`` on both databases during setup and cleanup.
+The next run can use a different follow mode, worker count, slot name or origin.
+
+A copied work directory carries the original catalog, and a physical database clone can retain the recorded database identifiers.
+Verify both database connections and the ownership of the replication objects before cleaning up after a copy or restore.
+
+For an older or partially initialized work directory, or a setup that could not record both database identities, run :ref:`pgcopydb_stream_cleanup` with the original source, target, work directory, slot and origin.
+After cleanup succeeds, rerun ``pgcopydb clone --follow`` with ``--restart`` in the same work directory.
+For ``pgcopydb follow``, use this explicit cleanup procedure before starting over.
+
+If cleanup was interrupted, inspect the remaining replication objects on both original databases and remove only those that belong to the old run.
+Start in a fresh work directory after you finish.
+If pgcopydb cannot read the original catalog, restore it before running explicit cleanup, or follow the same manual recovery procedure.
 
 Resuming with WAL workers
 ^^^^^^^^^^^^^^^^^^^^^^^^^
 
-With ``--wal-workers`` above 1, the catalog stores the worker count, the ``--wal-high-traffic-tables`` list and the worker of every table, and a resume must use the same two options.
+In ``sqlite`` mode with ``--wal-workers`` above 1, the catalog stores the worker count, the ``--wal-high-traffic-tables`` list and the worker of every table, and a resume must use the same two options.
 Each worker keeps its own catalog and CDC files in ``cdc/w<k>`` of the work directory, and resumes from its own replication origin, so a worker killed right after a COMMIT on the target does not apply that transaction again.
 A resume never creates or copies a worker slot.
 It refuses to run when a worker slot is missing, uses another plugin than pgoutput, is invalidated, or has a confirmed flush LSN below the LSN the catalog recorded when the slots were created.
@@ -221,8 +246,15 @@ A ``pgcopydb follow``, or a ``pgcopydb clone --follow`` whose copy finished, tha
 A ``pgcopydb clone --follow`` that stops there before its copy finished has lost the exported snapshot, so its resume is refused with ``Refusing to resume the copy:``.
 Run ``pgcopydb stream cleanup`` and start over with ``--restart``.
 
-Foreign keys with WAL workers
-^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+In ``performance`` mode with multiple workers, retain the work directory, the source slot and every target origin.
+The work directory stores the mode, the worker count, the durable replay low-water mark, the spool, the transaction assignments and the target table classifications used for those assignments.
+Each worker resumes its assigned transactions from its own target origin.
+A resume refuses a different mode or worker count, a missing or invalid slot, or spool and assignment data that cannot account for the acknowledged WAL or the target origins.
+It also refuses a target that has lost commits below the saved low-water mark or a target table whose classification no longer matches the recorded one.
+If a schema change made while follow was stopped changed a table's classification, restore the previous schema before resuming.
+
+Foreign keys with SQLite WAL workers
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 With ``--wal-workers`` above 1, the foreign keys are created only once every WAL worker reached endpos.
 A command that stops before that exits with an error and logs ``Foreign keys are pending``.

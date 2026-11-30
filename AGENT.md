@@ -77,14 +77,20 @@ pgcopydb clone
     └── stream apply     (ld_apply.c)         → inline transform (ld_transform.c)
                                                  → *-replay.db, then apply to target
 
-pgcopydb clone --follow --follow-mode performance  (pgoutput only, one slot)
+pgcopydb clone --follow --follow-mode performance  (pgoutput only, one worker)
 └── follow worker
     ├── stream receive   (ld_stream.c)        → appends frames to cdc/<seq>.seg,
     │                                           cdc/relation.log, cdc/<seq>.idx
     └── stream apply     (ld_apply.c)         → reads the index, decodes the
                                                  frames, applies to the target
 
-pgcopydb clone --follow --wal-workers N  (N > 1, follow.c follow_supervise_workers)
+pgcopydb clone --follow --follow-mode performance --wal-workers N  (N > 1)
+└── follow supervisor                         follow.c follow_supervise_single_slot
+    ├── stream receive                        one slot S and publication S
+    ├── dispatcher                            assigns whole transactions from the raw spool
+    └── apply worker <k>  (k = 0 .. N-1)      origin O or O_w<k>
+
+pgcopydb clone --follow --wal-workers N  (sqlite mode, N > 1)
 └── follow supervisor                         syncs endpos/apply down, lowest LSNs up
     └── follow worker <k>  (k = 0 .. N-1)     own catalog and CDC files in cdc/w<k>/
         ├── stream receive                    slot S or S_w<k>, publications S_t<oid>
@@ -592,3 +598,7 @@ test-specific compose layer is built (~5 s).
 TEST=pagila PGVERSION=16 make tests/pagila
 sh ./ci/banned.h.sh
 ```
+
+`make tests/cdc-wal-workers-resume` runs the `kills` and `setup` cases by default.
+Run `CASE=setup make tests/cdc-wal-workers-resume` to select only the setup cases.
+`make tests/cdc-follow-mode` and `make tests/cdc-layout-refusal` cover option handling and mode compatibility with the current binary.

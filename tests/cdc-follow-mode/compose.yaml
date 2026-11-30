@@ -30,7 +30,7 @@ services:
     environment:
       PGCOPYDB_TABLE_JOBS: 2
       PGCOPYDB_INDEX_JOBS: 2
-      CASE: ${CASE:-options plugin modes tag}
+      CASE: ${CASE:-options plugin modes tag parallel}
     depends_on:
       - source
       - target

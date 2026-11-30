@@ -726,7 +726,8 @@ static bool
 copydb_write_own_publications(CopyDataSpec *specs, const char *snapshot)
 {
 	ReplicationSlot slot = { 0 };
-	bool walWorkers = specs->walWorkers > 1;
+	bool walWorkers = specs->walWorkers > 1 &&
+					  specs->followMode == FOLLOW_MODE_SQLITE;
 
 	if (!specs->follow)
 	{
@@ -1168,9 +1169,10 @@ copydb_write_restore_list_hook(void *ctx, ArchiveContentItem *item)
 		skip = true;
 	}
 
-	/* the WAL worker of a referenced table truncates it alone */
+	/* a SQLite WAL worker can truncate a referenced table alone */
 	if (!skip && isFK && !context->fkOnly &&
-		specs->follow && specs->walWorkers > 1)
+		specs->follow && specs->walWorkers > 1 &&
+		specs->followMode == FOLLOW_MODE_SQLITE)
 	{
 		skip = true;
 

@@ -7,6 +7,7 @@
 #include <errno.h>
 #include <getopt.h>
 #include <inttypes.h>
+#include <sys/stat.h>
 
 #include "postgres.h"
 #include "access/xlog_internal.h"
@@ -567,6 +568,12 @@ cli_stream_getopts(int argc, char **argv)
 		exit(EXIT_CODE_INTERNAL_ERROR);
 	}
 
+	/* The stdout printer reads the existing spool, including its saved options. */
+	if (current_command == &stream_apply_command && optind == argc && !hasRealTarget)
+	{
+		options.restart = false;
+	}
+
 	if (!cli_copydb_is_consistent(&options))
 	{
 		log_fatal("Failed to check options against the previous run, "
@@ -622,6 +629,52 @@ cli_stream_prefetch(int argc, char **argv)
 }
 
 
+/* A serial setup or stdin apply cannot own a parallel follow checkpoint. */
+static bool
+cli_stream_check_serial_directory(bool create)
+{
+	CopyFilePaths paths = { 0 };
+	DatabaseCatalog catalog = { 0 };
+	struct stat st;
+	WorkdirLockMode mode = streamDBoptions.restart ? WORKDIR_RESTART : WORKDIR_SHARED;
+	if (!copydb_prepare_filepaths(&paths, streamDBoptions.dir, NULL) ||
+		!copydb_lock_workdir(&paths, mode, create))
+	{
+		return false;
+	}
+	if (lstat(paths.sdbfile, &st) < 0)
+	{
+		if (errno == ENOENT)
+		{
+			return true;
+		}
+		log_error("Failed to inspect source catalog \"%s\": %m", paths.sdbfile);
+		return false;
+	}
+	if (!catalog_open_for_slot(paths.sdbfile, &catalog))
+	{
+		return false;
+	}
+	int count = 0;
+	bool found = false;
+	char tag[WAL_HIGH_TRAFFIC_TABLES_BUFSIZE] = { 0 };
+	ReplicationCleanup owner = { 0 };
+	bool ok = stream_check_cleanup_state(&catalog, &owner) &&
+			  catalog_read_wal_worker_setup(&catalog, &count, tag, sizeof(tag), &found);
+	if (!catalog_close(&catalog) || !ok)
+	{
+		return false;
+	}
+	if (found && streq(tag, FOLLOW_MODE_PERFORMANCE_TAG) && count != 1)
+	{
+		log_error("Refusing the work directory: this command cannot modify "
+				  "a performance setup with %d WAL workers", count);
+		return false;
+	}
+	return true;
+}
+
+
 /*
  * cli_stream_setup setups logical decoding on both the source and the target
  * database systems.
@@ -641,6 +694,10 @@ cli_stream_setup(int argc, char **argv)
 		exit(EXIT_CODE_BAD_ARGS);
 	}
 
+	if (!cli_stream_check_serial_directory(true))
+	{
+		exit(EXIT_CODE_BAD_STATE);
+	}
 	(void) find_pg_commands(&(copySpecs.pgPaths));
 
 	bool createWorkDir = true;
@@ -734,7 +791,9 @@ cli_stream_cleanup(int argc, char **argv)
 	bool createWorkDir = false;
 	bool service = false;
 
-	if (!copydb_init_workdir(&copySpecs,
+	if (!copydb_prepare_filepaths(&copySpecs.cfPaths, streamDBoptions.dir, NULL) ||
+		!copydb_lock_workdir(&copySpecs.cfPaths, WORKDIR_CLEANUP, false) ||
+		!copydb_init_workdir(&copySpecs,
 							 streamDBoptions.dir,
 							 service,
 							 NULL,
@@ -758,11 +817,20 @@ cli_stream_cleanup(int argc, char **argv)
 	 * A missing catalog means a run failed early. One that exists must open,
 	 * or cleanup would drop WAL worker objects by name pattern.
 	 */
-	if (file_exists(copySpecs.catalogs.source.dbfile) &&
-		!catalog_open(&(copySpecs.catalogs.source)))
+	struct stat st;
+	if (lstat(copySpecs.cfPaths.sdbfile, &st) == 0)
 	{
-		log_fatal("Failed to open catalog \"%s\", nothing was cleaned up",
-				  copySpecs.catalogs.source.dbfile);
+		if (!catalog_open_for_slot(copySpecs.cfPaths.sdbfile, &copySpecs.catalogs.source))
+		{
+			log_fatal("Failed to open catalog \"%s\", nothing was cleaned up",
+					  copySpecs.cfPaths.sdbfile);
+			exit(EXIT_CODE_INTERNAL_ERROR);
+		}
+	}
+	else if (errno != ENOENT)
+	{
+		log_fatal("Failed to inspect catalog \"%s\", nothing was cleaned up",
+				  copySpecs.cfPaths.sdbfile);
 		exit(EXIT_CODE_INTERNAL_ERROR);
 	}
 
@@ -947,6 +1015,11 @@ cli_stream_catchup(int argc, char **argv)
 		exit(EXIT_CODE_BAD_ARGS);
 	}
 
+	if (streamDBoptions.restart && !cli_stream_check_serial_directory(false))
+	{
+		exit(EXIT_CODE_BAD_STATE);
+	}
+
 	(void) find_pg_commands(&(copySpecs.pgPaths));
 
 	/*
@@ -1051,6 +1124,11 @@ cli_stream_replay(int argc, char **argv)
 		exit(EXIT_CODE_BAD_ARGS);
 	}
 
+	if (streamDBoptions.restart && !cli_stream_check_serial_directory(false))
+	{
+		exit(EXIT_CODE_BAD_STATE);
+	}
+
 	(void) find_pg_commands(&(copySpecs.pgPaths));
 
 	/*
@@ -1062,7 +1140,7 @@ cli_stream_replay(int argc, char **argv)
 	char *serviceName = "receive";
 
 	if (!copydb_init_workdir(&copySpecs,
-							 NULL,
+							 streamDBoptions.dir,
 							 service,
 							 serviceName,
 							 streamDBoptions.restart,
@@ -1388,6 +1466,10 @@ cli_stream_apply(int argc, char **argv)
 					  "with stream apply -");
 			exit(EXIT_CODE_BAD_ARGS);
 		}
+		if (!cli_stream_check_serial_directory(false))
+		{
+			exit(EXIT_CODE_BAD_STATE);
+		}
 
 		CopyDataSpec copySpecs = { 0 };
 
@@ -1469,6 +1551,11 @@ cli_stream_apply(int argc, char **argv)
 	{
 		commandline_help(stderr);
 		exit(EXIT_CODE_BAD_ARGS);
+	}
+
+	if (streamDBoptions.restart && !cli_stream_check_serial_directory(false))
+	{
+		exit(EXIT_CODE_BAD_STATE);
 	}
 
 	CopyDataSpec copySpecs = { 0 };
@@ -1715,6 +1802,11 @@ stream_start_in_mode(LogicalStreamMode mode)
 	{
 		/* errors have already been logged */
 		exit(EXIT_CODE_BAD_ARGS);
+	}
+
+	if (streamDBoptions.restart && !cli_stream_check_serial_directory(false))
+	{
+		exit(EXIT_CODE_BAD_STATE);
 	}
 
 	(void) find_pg_commands(&(copySpecs.pgPaths));

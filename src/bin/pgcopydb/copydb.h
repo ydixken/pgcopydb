@@ -388,10 +388,19 @@ extern GUC srcSettings[];
 extern GUC dstSettings[];
 
 /* copydb.h */
-void cli_copy_prepare_specs(CopyDataSpec *copySpecs, CopyDataSection section);
+void cli_copy_prepare_specs(CopyDataSpec *copySpecs, CopyDataSection section,
+							bool cleanupRestart);
 
 bool copydb_clone_database(CopyDataSpec *copySpecs);
 
+typedef enum
+{
+	WORKDIR_SHARED,
+	WORKDIR_CLEANUP,
+	WORKDIR_RESTART
+} WorkdirLockMode;
+
+bool copydb_lock_workdir(CopyFilePaths *paths, WorkdirLockMode mode, bool create);
 bool copydb_init_workdir(CopyDataSpec *copySpecs,
 						 char *dir,
 						 bool service,

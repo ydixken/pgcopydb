@@ -264,7 +264,7 @@ jobs:
             PGVERSION: 18
           - TEST: cdc-origin-source-performance
             PGVERSION: 18
-    steps:
+    steps: &test-steps
       - name: Checkout repository
         uses: actions/checkout@v5
         with:
@@ -311,3 +311,23 @@ jobs:
         timeout-minutes: 15
         run: |
           make tests/${TEST}
+
+  # A separate matrix keeps both groups within the 256-job matrix limit.
+  performance_workers:
+    name: Run performance worker tests
+    runs-on: ubuntu-latest
+    needs: build_images
+    strategy:
+      fail-fast: false
+      matrix:
+        PGVERSION:
+          - 16
+          - 17
+          - 18
+        TEST:
+          - cdc-perf-workers
+          - cdc-perf-workers-endpos
+          - cdc-perf-workers-fk
+          - cdc-perf-workers-resume
+          - cdc-perf-workers-idle
+    steps: *test-steps

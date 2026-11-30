@@ -10,6 +10,7 @@
 
 #include "parson.h"
 
+#include "catalog.h"
 #include "copydb.h"
 #include "queue_utils.h"
 #include "pgsql.h"
@@ -851,14 +852,13 @@ bool stream_sync_sentinel(LogicalStreamContext *context);
 
 bool buildReplicationURI(const char *pguri, char **repl_pguri);
 
+bool stream_check_cleanup_state(DatabaseCatalog *catalog, ReplicationCleanup *owner);
 bool stream_setup_databases(CopyDataSpec *copySpecs, StreamSpecs *streamSpecs);
 
 bool stream_cleanup_databases(CopyDataSpec *copySpecs,
 							  char *slotName,
 							  char *origin);
 
-bool stream_create_origin(CopyDataSpec *copySpecs,
-						  char *nodeName, uint64_t startpos);
 
 bool stream_create_sentinel(CopyDataSpec *copySpecs,
 							uint64_t startpos,

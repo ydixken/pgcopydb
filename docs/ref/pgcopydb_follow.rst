@@ -407,6 +407,9 @@ The following options are available to ``pgcopydb follow``:
   In that case, the ``--restart`` option can be used to allow pgcopydb to
   delete traces from a previous run.
 
+  Use :ref:`pgcopydb_stream_cleanup` with the original setup before restarting in an existing work directory.
+  See :ref:`restarting_follow`.
+
 --resume
 
   When the pgcopydb command was terminated before completion, either by an
@@ -549,9 +552,9 @@ The following options are available to ``pgcopydb follow``:
 
 --wal-workers
 
-  Number of processes that receive and apply changes, from 1 to 16.
-  The default is 1, which keeps the replication slot, origin and publication names of a single process.
-  With a value above 1, the follow process supervises N WAL workers, and each of them runs its own receive and apply processes for the tables assigned to it.
+  Number of workers that apply changes, from 1 to 16.
+  The default is 1, with one replication slot and one origin.
+  In ``sqlite`` mode with a value above 1, the follow process supervises N WAL workers, and each of them runs its own receive and apply processes for the tables assigned to it.
   Worker k, from 1 to N-1, uses the slot ``<slot>_w<k>`` and the origin ``<origin>_w<k>`` while worker 0 keeps the given names, and each published table gets its own publication ``<slot>_t<oid>`` instead of one publication for all tables.
   Each worker keeps its catalog and its CDC files in the ``w<k>`` sub-directory of the CDC directory.
 
@@ -577,21 +580,44 @@ The following options are available to ``pgcopydb follow``:
   Exit 0 means that the foreign keys exist, and a command that stops before that, on a signal or an error, exits with an error and logs ``Foreign keys are pending``.
   See :ref:`resuming_operations` for a rerun.
 
-  A value above 1 requires a source running Postgres 13 or later, the pgoutput plugin, a publication that pgcopydb manages (no ``--publication``), no ``--all-databases``, a slot name of at most 51 bytes and an origin of at most 59 bytes.
-  The slot name and the origin must not end in ``_w<digits>`` or ``_t<digits>``, because WAL workers name their own slots, origins and publications that way.
+  In ``performance`` mode with multiple workers, one receiver uses one slot and one publication with the same name.
+  A dispatcher assigns each complete transaction to one of the N workers, each with its own origin.
+  The dispatcher uses row keys for keyed tables and can spread inserts to keyless tables across workers.
+  It orders all changes to a table with a unique or exclusion constraint that the row key does not cover.
+  It drains preceding work before applying changes to a barrier table.
+  Barrier tables include materialized views and tables with replica-enabled triggers or rules on the table or a descendant.
+  The post-data step of ``pgcopydb clone`` creates foreign keys before cutover.
+  One worker applies a TRUNCATE covering related tables as a single statement.
+  See :ref:`single_slot_endpos` for the cutover rules.
+
+  .. caution::
+
+     Change target triggers, rules, indexes and constraints before parallel performance follow starts or after cutover.
+     A target change during a run can alter how transactions must be ordered without the dispatcher detecting it.
+
+  .. warning::
+
+     Frequent changes to barrier tables can make multiple workers slower than one.
+     Each transition between barrier and regular transactions makes all workers commit pending work before dispatch continues.
+
+  A value above 1 requires pgoutput, a publication that pgcopydb manages and a single database.
+  Both modes limit the slot name to 51 bytes and the origin to 59 bytes.
+  ``sqlite`` mode requires Postgres 13 or later on the source, and ``performance`` mode requires Postgres 12 or later on the target.
+  Both modes reserve the suffixes ``_w<digits>`` and ``_t<digits>`` on slot and origin names.
 
 --follow-mode
 
   Pipeline that the follow processes use, ``sqlite`` (the default) or ``performance``.
   ``sqlite`` is the SQLite CDC store, at every worker count.
-  ``performance`` writes the raw spool of :ref:`raw_spool` instead, and it requires ``--plugin pgoutput``, refuses ``--wal-high-traffic-tables``, and for now requires ``--wal-workers 1``.
+  ``performance`` writes the raw spool of :ref:`raw_spool` and requires ``--plugin pgoutput``.
   The mode belongs to the work directory: a run whose mode differs from the recorded one is refused with ``Refusing the work directory:`` before it writes.
   A directory written by a pgcopydb that had no follow mode is a ``sqlite`` directory.
 
 --wal-high-traffic-tables
 
   Comma-separated list of ``schema.table`` entries, without spaces, that each get a WAL worker of their own.
-  The list requires ``--wal-workers`` above 1, holds at most as many entries as WAL workers, and names each table once.
+  The list requires ``sqlite`` mode and ``--wal-workers`` above 1.
+  It holds at most as many entries as WAL workers and names each table once.
 
 --verbose
 
@@ -641,6 +667,7 @@ PGCOPYDB_WAL2JSON_NUMERIC_AS_STRING
 PGCOPYDB_WAL_WORKERS
 
   Number of WAL workers, from 1 to 16.
+  With multiple workers, ``sqlite`` uses one replication slot per worker and ``performance`` shares one slot.
   When ``--wal-workers`` is omitted from the command line, then this environment variable is used.
   Only ``pgcopydb clone`` and ``pgcopydb follow`` use it: ``pgcopydb snapshot --follow`` always sets up a single WAL worker.
 
@@ -651,7 +678,7 @@ PGCOPYDB_FOLLOW_MODE
 
 PGCOPYDB_WAL_HIGH_TRAFFIC_TABLES
 
-  Tables that each get a WAL worker of their own.
+  Tables that each get a WAL worker of their own in ``sqlite`` mode.
   When ``--wal-high-traffic-tables`` is omitted from the command line, then this environment variable is used.
 
 PGCOPYDB_SNAPSHOT

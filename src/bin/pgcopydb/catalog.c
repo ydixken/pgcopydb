@@ -45,6 +45,12 @@
 	"  family integer not null, weight integer not null, " \
 	"  bytes integer not null, worker integer not null)"
 
+#define REPLICATION_CLEANUP_DDL \
+	"create table if not exists replication_cleanup(" \
+	"id integer primary key check(id = 1), state integer not null check(state in (1,2,3)), " \
+	"source text, target text, slot text, origin text, lsn integer, workers integer, " \
+	"performance integer)"
+
 #define CDC_TARGET_FACTS_DDL \
 	"create table if not exists cdc_target_facts(" \
 	"oid integer primary key, fact text not null, class integer not null, " \
@@ -306,6 +312,7 @@ static char *sourceDBcreateTableDDLs[] = {
 	"  relname_re text"
 	")",
 
+	REPLICATION_CLEANUP_DDL,
 	WAL_WORKER_SETUP_DDL,
 	WAL_WORKER_TABLE_DDL,
 	CDC_TARGET_FACTS_DDL,
@@ -1789,7 +1796,8 @@ catalog_upgrade_schema(DatabaseCatalog *catalog)
 	}
 
 	if (catalog->type == DATABASE_CATALOG_TYPE_SOURCE &&
-		(!catalog_execute(catalog, WAL_WORKER_SETUP_DDL) ||
+		(!catalog_execute(catalog, REPLICATION_CLEANUP_DDL) ||
+		 !catalog_execute(catalog, WAL_WORKER_SETUP_DDL) ||
 		 !catalog_execute(catalog, WAL_WORKER_TABLE_DDL) ||
 		 !catalog_execute(catalog, CDC_TARGET_FACTS_DDL) ||
 		 !catalog_execute(catalog, CDC_TARGET_FACT_REVISION_DDL)))
@@ -3144,6 +3152,149 @@ catalog_open_for_slot(const char *dbfile, DatabaseCatalog *catalog)
 		return false;
 	}
 
+	return true;
+}
+
+
+static bool
+catalog_cleanup_fetch(SQLiteQuery *query)
+{
+	ReplicationCleanup *cleanup = query->context;
+	sqlite3_stmt *row = query->ppStmt;
+	cleanup->state = sqlite3_column_int(row, 0);
+	if (cleanup->state == CLEANUP_IN_PROGRESS || cleanup->state == CLEANUP_COMPLETE)
+	{
+		return true;
+	}
+	if (cleanup->state != CLEANUP_OWNED)
+	{
+		log_error("Invalid replication cleanup state");
+		return false;
+	}
+
+	struct
+	{
+		char *name;
+		size_t size;
+	}
+	fields[] = {
+		{ cleanup->source, sizeof(cleanup->source) },
+		{ cleanup->target, sizeof(cleanup->target) },
+		{ cleanup->slot, sizeof(cleanup->slot) },
+		{ cleanup->origin, sizeof(cleanup->origin) }
+	};
+	for (int i = 0; i < 4; i++)
+	{
+		const char *value = (const char *) sqlite3_column_text(row, i + 1);
+		if (i < 2 && value == NULL)
+		{
+			continue;
+		}
+		if (value == NULL || value[0] == '\0' ||
+			strlcpy(fields[i].name, value, fields[i].size) >= fields[i].size ||
+			strlen(value) != (size_t) sqlite3_column_bytes(row, i + 1))
+		{
+			log_error("Invalid replication cleanup identity");
+			return false;
+		}
+	}
+	cleanup->lsn = (uint64_t) sqlite3_column_int64(row, 5);
+	cleanup->workers = sqlite3_column_int(row, 6);
+	int performance = sqlite3_column_int(row, 7);
+	cleanup->performance = performance == 1;
+	if (cleanup->lsn == InvalidXLogRecPtr || cleanup->workers < 1 ||
+		cleanup->workers > MAX_WAL_WORKERS || (performance != 0 && performance != 1))
+	{
+		log_error("Invalid recorded replication topology");
+		return false;
+	}
+	return true;
+}
+
+
+bool
+catalog_read_cleanup(DatabaseCatalog *catalog, ReplicationCleanup *cleanup)
+{
+	*cleanup = (ReplicationCleanup) {
+		0
+	};
+
+	/* An old catalog has no ownership record until a writable open upgrades it. */
+	if (sqlite3_db_readonly(catalog->db, "main") == 1)
+	{
+		SQLiteQuery check = { 0 };
+		char *sql = "select 1 from sqlite_master where type = 'table' "
+					"and name = 'replication_cleanup'";
+		if (!catalog_sql_prepare(catalog->db, sql, &check))
+		{
+			return false;
+		}
+		int rc = catalog_sql_step(&check);
+		if (!catalog_sql_finalize(&check) || (rc != SQLITE_DONE && rc != SQLITE_ROW))
+		{
+			return false;
+		}
+		if (rc == SQLITE_DONE)
+		{
+			return true;
+		}
+	}
+	SQLiteQuery query = { .context = cleanup, .fetchFunction = catalog_cleanup_fetch };
+	char *sql = "select state, source, target, slot, origin, lsn, workers, performance "
+				"from replication_cleanup where id = 1";
+	return catalog_sql_prepare(catalog->db, sql, &query) &&
+		   catalog_sql_execute_once(&query);
+}
+
+
+bool
+catalog_record_cleanup_owner(DatabaseCatalog *catalog, ReplicationCleanup *cleanup)
+{
+	char *sql = "insert into replication_cleanup "
+				"(id,state,source,target,slot,origin,lsn,workers,performance) "
+				"values (1,1,$1,$2,$3,$4,$5,$6,$7)";
+	BindParam params[] = {
+		{ BIND_PARAMETER_TYPE_TEXT, "source", 0, cleanup->source },
+		{ BIND_PARAMETER_TYPE_TEXT, "target", 0, cleanup->target },
+		{ BIND_PARAMETER_TYPE_TEXT, "slot", 0, cleanup->slot },
+		{ BIND_PARAMETER_TYPE_TEXT, "origin", 0, cleanup->origin },
+		{ BIND_PARAMETER_TYPE_INT64, "lsn", cleanup->lsn, NULL },
+		{ BIND_PARAMETER_TYPE_INT, "workers", cleanup->workers, NULL },
+		{ BIND_PARAMETER_TYPE_INT, "performance", cleanup->performance, NULL }
+	};
+	SQLiteQuery query = { 0 };
+	return catalog_sql_prepare(catalog->db, sql, &query) &&
+		   catalog_sql_bind(&query, params, 7) &&
+		   catalog_sql_execute_once(&query);
+}
+
+
+/* Commit the claim before PostgreSQL can drop any object outside this catalog. */
+bool
+catalog_start_cleanup(DatabaseCatalog *catalog)
+{
+	char *sql = "insert into replication_cleanup(id, state) values (1, 2) "
+				"on conflict(id) do update set state = 2 where state = 1";
+	if (!sqlite3_get_autocommit(catalog->db) || !catalog_execute(catalog, sql) ||
+		sqlite3_changes(catalog->db) != 1)
+	{
+		log_error("Failed to claim the replication setup for cleanup");
+		return false;
+	}
+	return true;
+}
+
+
+bool
+catalog_finish_cleanup(DatabaseCatalog *catalog)
+{
+	char *sql = "update replication_cleanup set state = 3 where id = 1 and state = 2";
+	if (!sqlite3_get_autocommit(catalog->db) || !catalog_execute(catalog, sql) ||
+		sqlite3_changes(catalog->db) != 1)
+	{
+		log_error("Failed to record completed replication cleanup");
+		return false;
+	}
 	return true;
 }
 

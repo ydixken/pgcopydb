@@ -512,7 +512,9 @@ cli_clone(int argc, char **argv)
 		exit(EXIT_CODE_BAD_ARGS);
 	}
 
-	(void) cli_copy_prepare_specs(&copySpecs, DATA_SECTION_ALL);
+	(void) cli_copy_prepare_specs(&copySpecs, DATA_SECTION_ALL,
+								  copyDBoptions.restart && copyDBoptions.follow &&
+								  !copyDBoptions.allDatabases);
 
 	/* at the moment these are not covered by cli_copy_prepare_specs() */
 	copySpecs.follow = copyDBoptions.follow;
@@ -663,23 +665,6 @@ clone_and_follow(CopyDataSpec *copySpecs)
 	streamSpecs.coordPort = copyDBoptions.port;
 	streamSpecs.walWorkers = copySpecs->walWorkers;
 	streamSpecs.followMode = copySpecs->followMode;
-
-	/*
-	 * When using pgcopydb clone --follow --restart we first cleanup the
-	 * previous setup, and that includes dropping the replication slot.
-	 */
-	if (copySpecs->restart)
-	{
-		log_info("Clean-up replication setup, per --restart");
-
-		if (!stream_cleanup_databases(copySpecs,
-									  copyDBoptions.slot.slotName,
-									  copyDBoptions.origin))
-		{
-			/* errors have already been logged */
-			exit(EXIT_CODE_INTERNAL_ERROR);
-		}
-	}
 
 	/*
 	 * First create/export a snapshot for the whole clone --follow operations.
@@ -880,7 +865,7 @@ cli_follow(int argc, char **argv)
 		exit(EXIT_CODE_BAD_ARGS);
 	}
 
-	(void) cli_copy_prepare_specs(&copySpecs, DATA_SECTION_ALL);
+	(void) cli_copy_prepare_specs(&copySpecs, DATA_SECTION_ALL, false);
 	if (!follow_check_setup(&copySpecs, &copyDBoptions, true))
 	{
 		exit(EXIT_CODE_BAD_STATE);

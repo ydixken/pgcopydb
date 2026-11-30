@@ -191,6 +191,11 @@ jobs:
           - cdc-wal-workers-fk
           - cdc-wal-workers-resume
           - cdc-wal-workers-idle
+          - cdc-perf-workers
+          - cdc-perf-workers-endpos
+          - cdc-perf-workers-fk
+          - cdc-perf-workers-resume
+          - cdc-perf-workers-idle
           - wal-workers-assign
           - cdc-spool-format
           - cdc-dispatch-unit
@@ -336,6 +341,16 @@ jobs:
           - TEST: cdc-wal-workers-resume
             PGVERSION: 16
           - TEST: cdc-wal-workers-idle
+            PGVERSION: 16
+          - TEST: cdc-perf-workers
+            PGVERSION: 16
+          - TEST: cdc-perf-workers-endpos
+            PGVERSION: 16
+          - TEST: cdc-perf-workers-fk
+            PGVERSION: 16
+          - TEST: cdc-perf-workers-resume
+            PGVERSION: 16
+          - TEST: cdc-perf-workers-idle
             PGVERSION: 16
           - TEST: wal-workers-assign
             PGVERSION: 16

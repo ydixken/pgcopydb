@@ -19,6 +19,8 @@ all: pagila pagila-multi-steps blobs unit filtering extensions \
 	 cdc-receive-group-commit cdc-endpos-before-txn cdc-origin-source cdc-wal-workers \
 	 cdc-wal-workers-endpos cdc-wal-workers-fk cdc-wal-workers-resume \
 	 cdc-wal-workers-idle wal-workers-assign cdc-spool-format cdc-dispatch-unit \
+	 cdc-perf-workers cdc-perf-workers-endpos cdc-perf-workers-fk \
+	 cdc-perf-workers-resume cdc-perf-workers-idle \
 	 cdc-spool-settings cdc-spool-resend cdc-spool-relation \
 	 cdc-follow-mode cdc-layout-refusal \
 	 cdc-parallel-differential \
@@ -127,9 +129,13 @@ cdc-wal-workers-fk: build
 	$(MAKE) -C $@
 
 cdc-wal-workers-resume: build
-	$(MAKE) -C $@
+	CASE="$${CASE:-kills setup}" $(MAKE) -C $@
 
 cdc-wal-workers-idle: build
+	$(MAKE) -C $@
+
+cdc-perf-workers cdc-perf-workers-endpos cdc-perf-workers-fk \
+cdc-perf-workers-resume cdc-perf-workers-idle: build
 	$(MAKE) -C $@
 
 cdc-filtering-pgoutput: build
@@ -367,6 +373,8 @@ clean-images:
 .PHONY: catalog-stmt-cache cdc-receive-group-commit cdc-endpos-before-txn cdc-origin-source cdc-wal-workers
 .PHONY: cdc-wal-workers-endpos cdc-wal-workers-fk cdc-wal-workers-resume
 .PHONY: cdc-wal-workers-idle wal-workers-assign cdc-spool-format cdc-dispatch-unit cdc-parallel-crash
+.PHONY: cdc-perf-workers cdc-perf-workers-endpos cdc-perf-workers-fk
+.PHONY: cdc-perf-workers-resume cdc-perf-workers-idle
 .PHONY: cdc-spool-settings cdc-follow-mode cdc-layout-refusal
 .PHONY: cdc-origin-source-performance cdc-spool-resend cdc-spool-relation
 .PHONY: cdc-wal-workers-idle wal-workers-assign cdc-spool-format

@@ -265,9 +265,10 @@ It covers a clean drain when endpos falls between or inside transactions without
 Apply also marks itself ``'done'`` when a signal stopped it, so (b) alone does not prove a drain.
 
 ``follow_reached_endpos`` checks (a) first; if (a) misses, it checks (b).
-A WAL worker uses (b) only, because its apply marks itself ``'done'`` at endpos only, see :ref:`wal_workers_endpos`.
+A ``sqlite`` WAL worker uses (b) only, because its apply marks itself ``'done'`` at endpos only, see :ref:`wal_workers_endpos`.
 
-A run on the raw spool uses (b) alone, and with the endpos it served: the apply row holds ``'done'`` and that endpos only where the worker reached the finish of its cut.
+A run on the raw spool uses (b) alone, and with the endpos it served.
+The apply row holds ``'done'`` and that endpos only after the run has finished its cut, see :ref:`single_slot_endpos` for multiple workers.
 Its replay_lsn can hold a commit above endpos, which would make (a) report an endpos the run never drained to, and every other exit leaves the row with ``'error'``.
 So exit code 0 with endpos set implies the marker, a run that a signal stops short of endpos exits with an error, and a resume reads the marker to decide whether it is done.
 
@@ -324,12 +325,16 @@ after a committed batch.
 The in-memory ``pipeline_state`` is checkpointed to ``sourceDB`` periodically
 and once more at end of processing, rather than once per transaction.
 
-Performance mode has no transform stage: its driver reads the transaction index
+Performance mode has no transform stage. With one worker, the driver reads the transaction index
 in commit order, decodes the frames of one transaction, and sends the statements
 of that transaction to the target. There is no stage boundary to make progress
 across, so the loop ends when the index holds no further record below the cut.
 The ``apply`` row of ``pipeline_state`` then records the cut it reached, where
 the SQLite path records the last COMMIT it applied.
+
+With multiple workers, the dispatcher reads the transaction index in commit order and writes each assignment durably before the worker can send the transaction to the target.
+Each worker decodes and applies its own assignments, waiting for earlier transactions that change the same row or depend on the same table.
+See :ref:`resuming_operations` for the files and target state the workers need on resume.
 
 Restart safety
 ~~~~~~~~~~~~~~
@@ -381,14 +386,14 @@ A reader therefore never meets an index record whose frames or relation definiti
 ``pgcopydb stream prune`` removes a closed segment, the index file first so that every index file left has its segment, once the stored low-water mark is above that segment's last commit.
 
 The segment number, not a file pair, is the unit of rotation and of cleanup, and the relation log stays as long as the spool does.
-Apply holds no cursor in SQLite: it restarts from the target replication origin, skips every transaction at or below it, and stops at the cut.
+Each apply worker restarts from its own target replication origin and skips assigned transactions at or below that position.
 
 .. _wal_workers_endpos:
 
 One endpos for several WAL workers
 ----------------------------------
 
-With ``--wal-workers`` above 1, each WAL worker decodes its own replication slot, and pgoutput sends a transaction to a worker only when the transaction changes a table of that worker.
+In ``sqlite`` mode with ``--wal-workers`` above 1, each WAL worker decodes its own replication slot, and pgoutput sends a transaction to a worker only when the transaction changes a table of that worker.
 The BEGIN of that stream is at the first change the worker gets, so one source transaction has a different BEGIN position in each stream.
 Its commit LSN, the end of its COMMIT record, is the same in every stream.
 
@@ -437,6 +442,22 @@ Two guards stop a run that would otherwise duplicate or lose changes:
 - Each worker at start, and the supervisor before it reports done, checks that the publications of each worker exist, publish its tables, and publish no table of another worker.
   Postgres 18 skips a dropped publication with a warning and streams on, which would lose the changes of its table without an error.
 
+.. _single_slot_endpos:
+
+One cut for performance workers
+--------------------------------
+
+In ``performance`` mode with multiple workers, one receiver serves one replication slot and the dispatcher assigns whole transactions from that stream.
+When the supervisor sees endpos, it holds dispatch and lets every apply worker finish its current transaction, commit its open group and report its progress.
+The supervisor sets the cut to the greater of endpos and the highest progress any worker reported.
+The sentinel keeps the requested endpos, and the dispatcher and workers use the cut to apply only transactions with a commit LSN at or below it.
+
+The supervisor finishes after receive confirms it has drained, all transactions through the cut have been applied and every worker is idle.
+Each worker moves its origin to the confirm LSN, which is the cut or the start of the COMMIT record when the cut falls inside it.
+The supervisor then records completion and releases the sentinel replay LSN.
+It leaves the source slot at the position confirmed during streaming.
+A signal that stops the run short of completion leaves the done marker unset and the command exits with an error if endpos is set.
+
 .. _pipe_protocol:
 
 The receive→apply lifecycle pipe
@@ -476,7 +497,7 @@ pgcopydb layers the final-LSN payload on top of that bare death-watch so that
 than merely learning *that* the upstream is gone.
 Receive stops at the first record past endpos without writing it, and then the
 payload is endpos itself.
-A WAL worker adds a second LSN in the same write: how far its slot may be confirmed, see :ref:`wal_workers_endpos`.
+A ``sqlite`` WAL worker adds a second LSN in the same write: how far its slot may be confirmed, see :ref:`wal_workers_endpos`.
 Before it stops, receive reads endpos from the sentinel again, and when endpos
 has moved to or past that record it streams on.
 
@@ -517,8 +538,10 @@ Invariant summary
      - mid-txn or between-txn endpos
      - apply replay cursor; origin restart
 
-A WAL worker sets its slot, ``context->previousLSN``, its origin and ``sentinel.replay_lsn`` at endpos only once the conditions in :ref:`wal_workers_endpos` hold, or all four at the start of a COMMIT record that endpos falls inside.
+A ``sqlite`` WAL worker sets its slot, ``context->previousLSN``, its origin and ``sentinel.replay_lsn`` at endpos only once the conditions in :ref:`wal_workers_endpos` hold, or all four at the start of a COMMIT record that endpos falls inside.
 
 The table describes sqlite mode.
-In performance mode ``context->previousLSN`` and the origin move only at a confirmed group COMMIT as well, and the two values the table reads from the SQLite spool come from the raw spool instead: the network flush position from a synced index record, and the apply cursor from the target origin.
-``pipeline_state["apply"].run_end_lsn`` holds the cut of a run that reached endpos, and the done marker, not the two sentinel values, decides whether a resume has anything left to do.
+In performance mode, the network flush position comes from the synced index, and each apply cursor comes from its target origin.
+With one worker, the origin moves at confirmed group commits.
+With multiple workers, the sentinel replay LSN tracks the low-water mark, and origins also move in the finish described in :ref:`single_slot_endpos`.
+On resume the done marker identifies the endpos that the last completed run served.

@@ -138,7 +138,7 @@ Here is a description of the process tree:
    small lifecycle pipe (modelled on PostgreSQL's postmaster death-watch); see
    :ref:`pipe_protocol` for the design.
 
-   With ``--wal-workers`` above 1, the follow sub-process supervises one sub-process per WAL worker instead, and each WAL worker runs its own ``receive`` and ``apply`` processes::
+   In ``sqlite`` mode with ``--wal-workers`` above 1, the follow sub-process supervises one sub-process per WAL worker instead, and each WAL worker runs its own ``receive`` and ``apply`` processes::
 
      + pgcopydb follow supervisor [ --wal-workers 3 ]
        + pgcopydb follow worker 0
@@ -155,6 +155,12 @@ Here is a description of the process tree:
    The supervisor copies endpos and apply from the sentinel of the work directory to the sentinel of each worker, writes the lowest write, flush and replay LSN of the workers back, and runs the follow coordinator.
    When a worker fails, the supervisor stops the other workers with SIGQUIT, because a worker does not pass a SIGTERM on to its ``receive`` and ``apply`` processes.
    A worker stops when its supervisor exits, and on Linux the ``receive`` and ``apply`` processes of a worker stop when that worker exits.
+
+   In ``performance`` mode with ``--wal-workers`` above 1, one receiver writes the raw spool and one dispatcher assigns complete transactions to the N apply workers.
+   The follow part counts N + 3 processes, including the supervisor.
+   The sentinel replay LSN follows the low-water mark, the highest position through which every transaction has been applied.
+
+   In either mode, N WAL workers need N available replication-origin states on the target, governed by ``max_active_replication_origins`` on PostgreSQL 18 and later and ``max_replication_slots`` on earlier versions.
 
 .. _index_concurrency:
 

@@ -83,6 +83,31 @@ bool catalog_read_replication_slot(DatabaseCatalog *catalog,
 								   ReplicationSlot *slot);
 bool catalog_open_for_slot(const char *dbfile, DatabaseCatalog *catalog);
 
+typedef enum
+{
+	CLEANUP_UNRECORDED,
+	CLEANUP_OWNED,
+	CLEANUP_IN_PROGRESS,
+	CLEANUP_COMPLETE
+} ReplicationCleanupState;
+
+typedef struct ReplicationCleanup
+{
+	ReplicationCleanupState state;
+	char source[NAMEDATALEN];
+	char target[NAMEDATALEN];
+	char slot[NAMEDATALEN];
+	char origin[NAMEDATALEN];
+	uint64_t lsn;
+	int workers;
+	bool performance;
+} ReplicationCleanup;
+
+bool catalog_read_cleanup(DatabaseCatalog *catalog, ReplicationCleanup *cleanup);
+bool catalog_record_cleanup_owner(DatabaseCatalog *catalog, ReplicationCleanup *cleanup);
+bool catalog_start_cleanup(DatabaseCatalog *catalog);
+bool catalog_finish_cleanup(DatabaseCatalog *catalog);
+
 /* family is the partition root oid, or the table's own oid */
 typedef struct WalWorkerTable
 {

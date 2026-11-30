@@ -235,7 +235,7 @@ cli_copy_schema(int argc, char **argv)
 {
 	CopyDataSpec copySpecs = { 0 };
 
-	(void) cli_copy_prepare_specs(&copySpecs, DATA_SECTION_SCHEMA);
+	(void) cli_copy_prepare_specs(&copySpecs, DATA_SECTION_SCHEMA, false);
 
 	/*
 	 * First, we need to open a snapshot that we're going to re-use in all our
@@ -294,7 +294,7 @@ cli_copy_data(int argc, char **argv)
 {
 	CopyDataSpec copySpecs = { 0 };
 
-	(void) cli_copy_prepare_specs(&copySpecs, DATA_SECTION_ALL);
+	(void) cli_copy_prepare_specs(&copySpecs, DATA_SECTION_ALL, false);
 
 	/*
 	 * First, we need to open a snapshot that we're going to re-use in all our
@@ -345,7 +345,7 @@ cli_copy_table_data(int argc, char **argv)
 {
 	CopyDataSpec copySpecs = { 0 };
 
-	(void) cli_copy_prepare_specs(&copySpecs, DATA_SECTION_TABLE_DATA);
+	(void) cli_copy_prepare_specs(&copySpecs, DATA_SECTION_TABLE_DATA, false);
 
 	/*
 	 * First, we need to open a snapshot that we're going to re-use in all our
@@ -396,7 +396,7 @@ cli_copy_sequences(int argc, char **argv)
 {
 	CopyDataSpec copySpecs = { 0 };
 
-	(void) cli_copy_prepare_specs(&copySpecs, DATA_SECTION_SET_SEQUENCES);
+	(void) cli_copy_prepare_specs(&copySpecs, DATA_SECTION_SET_SEQUENCES, false);
 
 	/*
 	 * First, we need to open a snapshot that we're going to re-use in all our
@@ -444,7 +444,7 @@ cli_copy_indexes(int argc, char **argv)
 {
 	CopyDataSpec copySpecs = { 0 };
 
-	(void) cli_copy_prepare_specs(&copySpecs, DATA_SECTION_INDEXES);
+	(void) cli_copy_prepare_specs(&copySpecs, DATA_SECTION_INDEXES, false);
 
 	/*
 	 * First, we need to open a snapshot that we're going to re-use in all our
@@ -491,7 +491,7 @@ cli_copy_constraints(int argc, char **argv)
 {
 	CopyDataSpec copySpecs = { 0 };
 
-	(void) cli_copy_prepare_specs(&copySpecs, DATA_SECTION_CONSTRAINTS);
+	(void) cli_copy_prepare_specs(&copySpecs, DATA_SECTION_CONSTRAINTS, false);
 
 	log_info("Create constraints");
 
@@ -539,7 +539,7 @@ cli_copy_blobs(int argc, char **argv)
 {
 	CopyDataSpec copySpecs = { 0 };
 
-	(void) cli_copy_prepare_specs(&copySpecs, DATA_SECTION_BLOBS);
+	(void) cli_copy_prepare_specs(&copySpecs, DATA_SECTION_BLOBS, false);
 
 	/* ensure defaults */
 	copySpecs.skipLargeObjects = false;
@@ -588,7 +588,7 @@ cli_copy_roles(int argc, char **argv)
 {
 	CopyDataSpec copySpecs = { 0 };
 
-	(void) cli_copy_prepare_specs(&copySpecs, DATA_SECTION_SCHEMA);
+	(void) cli_copy_prepare_specs(&copySpecs, DATA_SECTION_SCHEMA, false);
 
 	if (!pg_copy_roles(&(copySpecs.pgPaths),
 					   &(copySpecs.connStrings),
@@ -623,7 +623,7 @@ cli_copy_extensions(int argc, char **argv)
 {
 	CopyDataSpec copySpecs = { 0 };
 
-	(void) cli_copy_prepare_specs(&copySpecs, DATA_SECTION_EXTENSIONS);
+	(void) cli_copy_prepare_specs(&copySpecs, DATA_SECTION_EXTENSIONS, false);
 
 	if (!copydb_prepare_snapshot(&copySpecs))
 	{

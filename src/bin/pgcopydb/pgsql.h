@@ -564,6 +564,7 @@ bool pgsql_replication_slot_exists(PGSQL *pgsql,
 								   bool *slotExists,
 								   uint64_t *lsn);
 
+bool pgsql_database_identity(PGSQL *pgsql, char identity[NAMEDATALEN]);
 bool pgsql_drop_replication_slot(PGSQL *pgsql, const char *slotName);
 
 /* Forward declaration; full definition in filtering.h */

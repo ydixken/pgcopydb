@@ -100,21 +100,22 @@ A follow run uses one of two pipelines, selected by ``--follow-mode`` or by
   - ``performance`` runs ``pgoutput`` on one replication slot and writes no
     SQLite spool. Receive appends the replication stream unchanged to a
     checksummed file spool, and apply decodes from the spool and sends the
-    statements to the target. See :ref:`raw_spool` for the files and the
+    statements to the target. With multiple workers, a dispatcher assigns
+    each complete transaction to one worker and orders transactions that
+    depend on one another. See :ref:`raw_spool` for the files and the
     durability rules.
 
 The mode belongs to the work directory: a run that resumes a directory of the
 other mode is refused before it writes anything. A directory written before
 this option existed is a ``sqlite`` directory, so every run in flight resumes
-unchanged. ``performance`` requires ``--plugin pgoutput``, it is not
-compatible with ``--wal-high-traffic-tables``, and it requires
-``--wal-workers 1``.
+unchanged. ``performance`` requires ``--plugin pgoutput``.
+``--wal-high-traffic-tables`` is available in ``sqlite`` mode.
 
-Both modes apply whole source transactions in commit order, and for most
-workloads they leave the same target. They differ in these cases:
+The modes differ in these cases:
 
   - A transaction that begins before ``--endpos`` and commits after it is left
-    out in ``performance`` mode, where the cut is a commit position.
+    out in ``performance`` mode unless the workers have already applied
+    changes that raise the cut. See :ref:`single_slot_endpos`.
 
   - A relation whose definition changes during the follow is decoded with the
     new definition in ``performance`` mode, and with the definition of the

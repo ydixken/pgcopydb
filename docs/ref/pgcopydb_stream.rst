@@ -96,10 +96,22 @@ The command ``pgcopydb stream cleanup`` connects to the source and target
 databases to delete the objects created in the ``pgcopydb stream setup``
 step.
 
-When the catalog in the work directory records WAL workers, the command also drops the worker slots ``<slot>_w<k>``, the publications ``<slot>_t<oid>`` and the worker origins ``<origin>_w<k>`` that it lists.
-When the work directory has no catalog that records a replication slot, for instance an empty directory created after the original one was lost, it drops every slot named ``<slot>_w<digits>``, every publication named ``<slot>_t<digits>`` and every origin named ``<origin>_w<digits>``.
+When the work directory records ``sqlite`` mode with multiple WAL workers, the command also drops the worker slots ``<slot>_w<k>``, the publications ``<slot>_t<oid>`` and the worker origins ``<origin>_w<k>`` that it lists.
+These SQLite setups use per-table publications, so cleanup preserves any publication named exactly like the base slot.
+When the work directory records ``performance`` mode, the command drops the single source slot, its pgcopydb-managed publication and the recorded workers' origins.
+It leaves slots and publications with the worker suffixes alone in ``performance`` mode.
+When the catalog records ownership of the replication setup, cleanup preserves any source schema named ``pgcopydb``.
+When the work directory records neither a slot nor a worker setup, as in an empty directory created after the original one was lost, it drops every slot named ``<slot>_w<digits>``, every publication named ``<slot>_t<digits>`` and every origin named ``<origin>_w<digits>``.
 A slot or an origin that is in use makes the command fail.
-When the work directory has a catalog that the command cannot open or read, it fails before it drops anything, rather than drop the WAL worker objects by name pattern.
+An unreadable catalog makes the command fail before it drops any objects.
+Repeating a successful cleanup with the same arguments returns success without dropping objects.
+If cleanup was interrupted, see :ref:`restarting_follow` for recovery.
+
+.. warning::
+
+   If the catalog has no ownership record, explicit cleanup drops the source schema ``pgcopydb`` and all its objects if the schema exists.
+   Verify that the previous migration owns the schema and its contents before you run cleanup.
+   If the schema contains unrelated data, remove only the verified replication objects and start in a fresh work directory.
 
 .. include:: ../include/stream-cleanup.rst
 
@@ -305,8 +317,8 @@ __ https://www.postgresql.org/docs/current/replication-origins.html
 
 .. include:: ../include/stream-apply.rst
 
-Use ``--target -`` to emit the SQL to standard output instead of connecting
-to a target database (used by the unit tests).
+Use ``--target -`` to print the SQL to standard output.
+In this form, ``stream apply`` reads the existing work directory and ignores ``--restart``.
 
 Options
 -------
@@ -347,6 +359,9 @@ The following options are available to ``pgcopydb stream`` sub-commands:
 
   In that case, the ``--restart`` option can be used to allow pgcopydb to
   delete traces from a previous run.
+
+  ``stream setup``, ``receive``, ``prefetch``, ``catchup``, ``replay``, and ``apply`` with a target refuse to restart a directory from a performance run with multiple workers.
+  Use :ref:`restarting_follow` to start that run over.
 
 --resume
 

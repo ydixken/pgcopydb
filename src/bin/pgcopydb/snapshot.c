@@ -707,7 +707,8 @@ copydb_create_logical_replication_slot(CopyDataSpec *copySpecs,
 	}
 
 	/* for pgoutput, create publication before the slot */
-	if (copySpecs->walWorkers > 1)
+	if (copySpecs->walWorkers > 1 &&
+		copySpecs->followMode == FOLLOW_MODE_SQLITE)
 	{
 		if (!copydb_prepare_wal_workers(copySpecs, slot))
 		{
@@ -750,6 +751,7 @@ copydb_create_logical_replication_slot(CopyDataSpec *copySpecs,
 	}
 
 	if (copySpecs->walWorkers > 1 &&
+		copySpecs->followMode == FOLLOW_MODE_SQLITE &&
 		!copydb_copy_wal_worker_slots(copySpecs, slot))
 	{
 		/* errors have already been logged */

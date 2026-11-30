@@ -2,7 +2,7 @@
 
 # The follow mode comes from the variable, and the option wins over it.  A
 # value that is neither mode stops the command, and performance mode refuses
-# the plugin and the worker count it cannot serve before it touches the
+# plugins it cannot serve before it touches the
 # source.  Two commands must stay out of that refusal: a receive that takes
 # its plugin from the previous run, and the cleanup that is the remedy of the
 # work directory refusal.
@@ -88,7 +88,7 @@ no_refusal() {
 # exported anything, and the SIGTERM below would then interrupt its
 # CREATE PUBLICATION and leave the publication on the source.
 spool_dir() {
-    local dir=$1 env_mode=$2 opt_mode=$3 slot=$4 snap_pid deadline base
+    local dir=$1 env_mode=$2 opt_mode=$3 slot=$4 plugin=${5:-pgoutput} snap_pid deadline base
     local opt=()
     base=/tmp/${tc}/$(basename "${dir}")
     test "${opt_mode}" = - || opt=(--follow-mode "${opt_mode}")
@@ -99,7 +99,7 @@ spool_dir() {
     fi
 
     rm -f "${base}-snapshot.out"
-    pgcopydb snapshot --follow --plugin pgoutput "${opt[@]}" --dir "${dir}" \
+    pgcopydb snapshot --follow --plugin "${plugin}" "${opt[@]}" --dir "${dir}" \
         --slot-name "${slot}" > "${base}-snapshot.out" 2> "${base}-snapshot.log" &
     snap_pid=$!
     deadline=$((SECONDS + 60))
@@ -160,8 +160,8 @@ options() {
 
     expect "${BAD_ARGS}" "${PERF_PREFIX}is not compatible with --wal-high-traffic-tables" high-traffic \
            pgcopydb follow --follow-mode performance --wal-high-traffic-tables public.t "${fresh[@]}"
-    expect "${BAD_ARGS}" "${PERF_PREFIX}requires --wal-workers 1, found --wal-workers 2" two-workers \
-           env PGCOPYDB_FOLLOW_MODE=performance pgcopydb clone --follow --wal-workers 2 "${fresh[@]}"
+    expect "${BAD_ARGS}" 'Option --wal-high-traffic-tables requires --wal-workers above 1' sqlite-high-traffic \
+           pgcopydb follow --follow-mode sqlite --wal-high-traffic-tables public.t "${fresh[@]}"
     expect "${BAD_ARGS}" "${PERF_PREFIX}is not compatible with stream apply -" apply-pipe \
            env PGCOPYDB_FOLLOW_MODE=performance pgcopydb stream apply "${fresh[@]}" -
 
@@ -192,7 +192,9 @@ options() {
 #
 plugin() {
     begin_case plugin
-    local dir=/tmp/plugin/pgcopydb copy=/tmp/plugin/copy
+    local dir=/tmp/plugin/pgcopydb copy=/tmp/plugin/copy legacy=/tmp/plugin/legacy name
+    local plugin_error="${PERF_PREFIX}requires --plugin pgoutput, found --plugin test_decoding"
+    local mismatch='Refusing the work directory: it was started with --follow-mode performance, and this run uses --follow-mode sqlite'
 
     # a receive takes the plugin of the previous run, so it must not be
     # refused for having none on its own command line
@@ -213,6 +215,30 @@ plugin() {
            --slot-name plugin_slot --origin plugin_slot_origin --dir "${copy}"
     check 'objects left after the cleanup of plugin_slot' '0|0' \
           "$(src -c "select count(*) from pg_replication_slots where slot_name = 'plugin_slot'")|$(src -c "select count(*) from pg_publication where pubname = 'plugin_slot'")"
+
+    unset PGCOPYDB_OUTPUT_PLUGIN
+    spool_dir "${legacy}" - - legacy_slot test_decoding
+    timeout 10s sqlite3 -init /dev/null -batch "${legacy}/schema/source.db" \
+        "insert into wal_worker_setup(id, workers, high_traffic) values (1, 1, 'performance')"
+    expect "${BAD_ARGS}" "${plugin_error}" legacy-follow \
+           env PGCOPYDB_FOLLOW_MODE=performance pgcopydb follow --resume --dir "${legacy}"
+    expect "${BAD_ARGS}" "${plugin_error}" legacy-clone \
+           pgcopydb clone --follow --follow-mode performance --resume --dir "${legacy}"
+    expect "${BAD_ARGS}" "${plugin_error}" legacy-snapshot \
+           pgcopydb snapshot --follow --follow-mode performance --dir "${legacy}"
+    for name in receive prefetch catchup replay apply; do
+        expect "${BAD_ARGS}" "${plugin_error}" "legacy-${name}" \
+               pgcopydb stream "${name}" --follow-mode performance --resume --dir "${legacy}"
+    done
+    expect 3 "${mismatch}" legacy-follow-option-wins \
+           env PGCOPYDB_FOLLOW_MODE=performance pgcopydb follow --follow-mode sqlite --resume --not-consistent --dir "${legacy}"
+    expect 3 "${mismatch}" legacy-receive-option-wins \
+           env PGCOPYDB_FOLLOW_MODE=performance pgcopydb stream receive --follow-mode sqlite --resume --dir "${legacy}"
+    expect 3 "${mismatch}" legacy-snapshot-option-wins \
+           env PGCOPYDB_FOLLOW_MODE=performance pgcopydb snapshot --follow --follow-mode sqlite --dir "${legacy}"
+    expect 0 'Creating replay CDC file' legacy-stdout \
+           pgcopydb stream apply --target - --dir "${legacy}"
+    cleanup_dir "${legacy}" cleanup-legacy legacy_slot
     echo "PASS [${tc}]"
 }
 
@@ -275,14 +301,53 @@ SQL
     echo "PASS [${tc}]"
 }
 
+parallel() {
+    begin_case parallel
+    local dir=/tmp/parallel/pgcopydb log=/tmp/parallel/clone.log pid deadline cut
+    local slot=parallel_slot origin=parallel_origin
+
+    src -c 'create table public.parallel_t (id int primary key, value text)' \
+        -c "insert into public.parallel_t values (1, 'copied')"
+    pgcopydb clone --verbose --follow --follow-mode performance --wal-workers 2 \
+        --slot-name "${slot}" --origin "${origin}" --dir "${dir}" > "${log}" 2>&1 &
+    pid=$!
+    deadline=$((SECONDS + 60))
+    until grep -qF 'Started single-slot dispatch process' "${log}"; do
+        kill -0 "${pid}" 2>/dev/null || fail 'parallel clone exited before apply'
+        test "${SECONDS}" -lt "${deadline}" || fail 'parallel dispatcher did not start'
+        sleep 0.2
+    done
+    check 'tag and worker count of the parallel directory' 'performance|2' \
+        "$(lite "${dir}/schema/source.db" 'select high_traffic, workers from wal_worker_setup')"
+
+    src -c "insert into public.parallel_t values (2, 'applied')"
+    cut=$(src -c 'select pg_current_wal_flush_lsn()')
+    pgcopydb stream sentinel set endpos --dir "${dir}" "${cut}" > /tmp/parallel/endpos.log 2>&1
+    src -c "select pg_logical_emit_message(true, 'pgcopydb', 'after endpos')" > /dev/null
+    deadline=$((SECONDS + 120))
+    while kill -0 "${pid}" 2>/dev/null; do
+        test "${SECONDS}" -lt "${deadline}" || fail 'parallel clone did not reach endpos'
+        sleep 0.2
+    done
+    wait "${pid}" || fail 'parallel clone failed'
+    check 'target rows at endpos' "$(src -c 'table public.parallel_t order by id')" \
+        "$(timeout 60s psql -X -q -At -v ON_ERROR_STOP=1 -d "${PGCOPYDB_TARGET_PGURI}" \
+           -c 'table public.parallel_t order by id')"
+    check 'parallel sentinel endpos' "${cut}" "$(pgcopydb stream sentinel get --endpos --dir "${dir}")"
+    expect 0 "Dropping replication origin \"${origin}\"" cleanup pgcopydb stream cleanup \
+        --slot-name "${slot}" --origin "${origin}" --dir "${dir}"
+    echo "PASS [${tc}]"
+}
+
 pgcopydb ping
 
-for c in ${CASE:-options plugin modes tag}; do
+for c in ${CASE:-options plugin modes tag parallel}; do
     case "${c}" in
         options) options ;;
         plugin) plugin ;;
         modes) modes ;;
         tag) tag_case ;;
+        parallel) parallel ;;
         *) fail "unknown case ${c}" ;;
     esac
 done

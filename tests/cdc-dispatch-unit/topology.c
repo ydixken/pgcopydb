@@ -66,8 +66,16 @@ main(int argc, char **argv)
 		  "record the single-slot setup");
 
 	copy.sourceSnapshot.exportedCreateSlotSnapshot = true;
+	copy.sourceSnapshot.stream.system = stream.system;
 	check(stream_setup_databases(&copy, &specs),
 		  "initialize the sentinel and origins after a fresh slot on resume");
+	uint32_t wrongOrigin = 0;
+	strlcpy(specs.origin, "dispatch_other", sizeof(specs.origin));
+	check(!stream_setup_databases(&copy, &specs) &&
+		  pgsql_replication_origin_oid(&pg, specs.origin, &wrongOrigin) &&
+		  wrongOrigin == 0,
+		  "refuse a different origin before touching it");
+	strlcpy(specs.origin, "dispatch_topology", sizeof(specs.origin));
 	copy.sourceSnapshot.exportedCreateSlotSnapshot = false;
 	copy.walWorkers = 3;
 	check(!reuse_slot(&copy, &specs), "resume refuses a changed WAL worker count");

@@ -96,11 +96,13 @@ ensure_empty_dir(const char *dirname, int mode)
 
 	if (directory_exists(dirname))
 	{
-		if (!rmtree(dirname, true))
+		/* Workdir locks stay on this inode across a restart. */
+		if (chmod(dirname, mode) != 0 || !rmtree(dirname, false))
 		{
-			log_error("Failed to remove directory \"%s\": %m", dirname);
+			log_error("Failed to empty directory \"%s\": %m", dirname);
 			return false;
 		}
+		return true;
 	}
 	else
 	{

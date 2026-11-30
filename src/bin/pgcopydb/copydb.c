@@ -4,8 +4,12 @@
  */
 
 #include <errno.h>
+#include <fcntl.h>
 #include <getopt.h>
 #include <inttypes.h>
+#include <limits.h>
+#include <sys/file.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -90,8 +94,128 @@ KeyVal connStringDefaults = {
 };
 
 
+/* Forked workers share these descriptors. An exec must release its copies. */
+static int workdirFD = -1;
+static int externalCDCFD = -1;
+static bool workdirExclusive = false;
+static bool cdcIsTopDir = false;
+static char multiDatabaseDir[MAXPGPATH] = { 0 };
+
+
+static bool
+copydb_flock_directory(int fd, bool exclusive, const char *dirname)
+{
+	int mode = exclusive ? LOCK_EX : LOCK_SH;
+	while (flock(fd, mode | LOCK_NB) != 0)
+	{
+		if (errno == EINTR)
+		{
+			continue;
+		}
+		if (errno == EWOULDBLOCK)
+		{
+			log_error("Work directory is in use: \"%s\"", dirname);
+		}
+		else
+		{
+			log_error("Failed to lock work directory \"%s\": %m", dirname);
+		}
+		return false;
+	}
+	return true;
+}
+
+
+static int
+copydb_open_workdir(const char *dirname, bool create)
+{
+	if (create && !copydb_rmdir_or_mkdir(dirname, false))
+	{
+		return -1;
+	}
+	int fd = open(dirname, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	if (fd < 0)
+	{
+		log_error("Failed to open work directory \"%s\": %m", dirname);
+	}
+	return fd;
+}
+
+
+bool
+copydb_lock_workdir(CopyFilePaths *paths, WorkdirLockMode mode, bool create)
+{
+	struct stat top = { 0 }, other = { 0 };
+	bool exclusive = mode != WORKDIR_SHARED;
+	if (workdirFD >= 0)
+	{
+		if (fstat(workdirFD, &top) != 0 || stat(paths->topdir, &other) != 0 ||
+			top.st_dev != other.st_dev || top.st_ino != other.st_ino ||
+			(exclusive && !workdirExclusive))
+		{
+			log_error("Cannot reuse the work directory lock for \"%s\"", paths->topdir);
+			return false;
+		}
+		return true;
+	}
+
+	int topFD = copydb_open_workdir(paths->topdir, create);
+	int cdcFD = -1;
+	bool sameDirectory = false;
+	bool ok = topFD >= 0 && copydb_flock_directory(topFD, exclusive, paths->topdir);
+	char nested[MAXPGPATH] = { 0 };
+	sformat(nested, sizeof(nested), "%s/cdc", paths->topdir);
+	if (ok && !streq(nested, paths->cdc.dir))
+	{
+		cdcFD = copydb_open_workdir(paths->cdc.dir, true);
+		ok = cdcFD >= 0 && fstat(topFD, &top) == 0 && fstat(cdcFD, &other) == 0;
+		if (ok && top.st_dev == other.st_dev && top.st_ino == other.st_ino)
+		{
+			sameDirectory = true;
+			(void) close(cdcFD);
+			cdcFD = -1;
+		}
+		else if (ok && mode == WORKDIR_RESTART)
+		{
+			char topPath[PATH_MAX] = { 0 };
+			char cdcPath[PATH_MAX] = { 0 };
+			ok = realpath(paths->topdir, topPath) != NULL &&
+				 realpath(paths->cdc.dir, cdcPath) != NULL &&
+				 !path_is_prefix_of_path(topPath, cdcPath) &&
+				 !path_is_prefix_of_path(cdcPath, topPath);
+			if (!ok)
+			{
+				log_error("The external CDC directory overlaps the work directory");
+			}
+		}
+		if (ok && cdcFD >= 0)
+		{
+			ok = copydb_flock_directory(cdcFD, exclusive, paths->cdc.dir);
+		}
+	}
+	if (!ok)
+	{
+		if (cdcFD >= 0)
+		{
+			(void) close(cdcFD);
+		}
+		if (topFD >= 0)
+		{
+			(void) close(topFD);
+		}
+		return false;
+	}
+	workdirFD = topFD;
+	externalCDCFD = cdcFD;
+	cdcIsTopDir = sameDirectory;
+	workdirExclusive = exclusive;
+	sformat(multiDatabaseDir, sizeof(multiDatabaseDir), "%s/db", paths->topdir);
+	return true;
+}
+
+
 /*
- * copydb_init_tempdir initialises the file paths that are going to be used to
+ * copydb_init_workdir initialises the file paths that are going to be used to
  * store temporary information while the pgcopydb process is running.
  */
 bool
@@ -121,6 +245,15 @@ copydb_init_workdir(CopyDataSpec *copySpecs,
 	if (!createWorkDir && !directory_exists(cfPaths->topdir))
 	{
 		log_fatal("Work directory \"%s\" does not exists", cfPaths->topdir);
+		return false;
+	}
+
+	/* Internal database entries run under their command's outer lock. */
+	bool nested = workdirFD >= 0 && !service && serviceName == NULL &&
+				  path_is_prefix_of_path(multiDatabaseDir, cfPaths->topdir);
+	WorkdirLockMode mode = restart ? WORKDIR_RESTART : WORKDIR_SHARED;
+	if (!nested && !copydb_lock_workdir(cfPaths, mode, createWorkDir))
+	{
 		return false;
 	}
 
@@ -163,6 +296,11 @@ copydb_init_workdir(CopyDataSpec *copySpecs,
 
 	for (int i = 0; dirs[i] != NULL; i++)
 	{
+		if ((!nested && cdcIsTopDir && dirs[i] == cfPaths->cdc.dir) ||
+			streq(dirs[i], cfPaths->topdir))
+		{
+			continue;
+		}
 		if (!copydb_rmdir_or_mkdir(dirs[i], removeDir))
 		{
 			/* errors have already been logged */
@@ -170,6 +308,16 @@ copydb_init_workdir(CopyDataSpec *copySpecs,
 		}
 	}
 
+	if (restart && !nested)
+	{
+		if (!copydb_flock_directory(workdirFD, false, cfPaths->topdir) ||
+			(externalCDCFD >= 0 &&
+			 !copydb_flock_directory(externalCDCFD, false, cfPaths->cdc.dir)))
+		{
+			return false;
+		}
+		workdirExclusive = false;
+	}
 	return true;
 }
 

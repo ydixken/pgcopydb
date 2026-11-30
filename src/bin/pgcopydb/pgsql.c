@@ -5390,6 +5390,40 @@ pgsql_replication_slot_exists(PGSQL *pgsql, const char *slotName,
 }
 
 
+/* An empty identity means the current role cannot read the control file. */
+bool
+pgsql_database_identity(PGSQL *pgsql, char identity[NAMEDATALEN])
+{
+	SingleValueResultContext allowed = { { 0 }, PGSQL_RESULT_BOOL, false };
+	char *privilege = "select pg_catalog.has_function_privilege(current_user, "
+					  "pg_catalog.to_regprocedure('pg_catalog.pg_control_system()'), "
+					  "'execute')";
+	identity[0] = '\0';
+	if (!pgsql_execute_with_params(pgsql, privilege, 0, NULL, NULL, &allowed,
+								   &parseSingleValueResult) || !allowed.parsedOk)
+	{
+		return false;
+	}
+	if (allowed.isNull || !allowed.boolVal)
+	{
+		return true;
+	}
+	SingleValueResultContext result = { { 0 }, PGSQL_RESULT_STRING, false };
+	char *sql = "select c.system_identifier::text || '/' || d.oid::text "
+				"from pg_catalog.pg_control_system() c, pg_catalog.pg_database d "
+				"where d.datname = pg_catalog.current_database()";
+	if (!pgsql_execute_with_params(pgsql, sql, 0, NULL, NULL, &result,
+								   &parseSingleValueResult) || !result.parsedOk ||
+		result.isNull || result.strVal == NULL)
+	{
+		return false;
+	}
+	bool ok = strlcpy(identity, result.strVal, NAMEDATALEN) < NAMEDATALEN;
+	free(result.strVal);
+	return ok;
+}
+
+
 /*
  * pgsql_drop_replication_slot drops a given replication slot.
  */
