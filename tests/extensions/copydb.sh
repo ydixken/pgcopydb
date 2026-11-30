@@ -61,7 +61,8 @@ psql -o /tmp/c.out -d ${PGCOPYDB_SOURCE_PGURI} -1 -f /usr/src/pgcopydb/countries
 psql -o /tmp/d.out -d ${PGCOPYDB_SOURCE_PGURI} -1 -f /usr/src/pgcopydb/ddl.sql
 
 # take a snapshot using role pagila on source database
-coproc ( pgcopydb snapshot --debug )
+coproc ( exec pgcopydb snapshot --debug )
+snapshot_pid=${COPROC_PID}
 
 sleep 1
 
@@ -88,11 +89,12 @@ pgcopydb copy extensions \
          --requirements ${r} \
          --resume --debug
 
+# Restart needs exclusive access to the snapshot's work directory.
+kill -TERM "${snapshot_pid}"
+wait "${snapshot_pid}"
+
 # now clone without superuser privileges (using role pagila on source and target)
 pgcopydb clone --skip-extensions --restart
-
-kill -TERM ${COPROC_PID}
-wait ${COPROC_PID}
 
 pgcopydb compare schema
 pgcopydb compare data
