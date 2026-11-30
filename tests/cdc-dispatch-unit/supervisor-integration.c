@@ -1,6 +1,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -10,6 +11,7 @@
 
 #include "env_utils.h"
 #include "file_utils.h"
+#include "ld_dispatch.h"
 #include "ld_service.h"
 #include "ld_stream.h"
 #include "signals.h"
@@ -24,9 +26,19 @@ typedef enum SupervisorCase
 	RESUME_REFUSED
 } SupervisorCase;
 
+typedef enum CutCase
+{
+	QUIET_CUT,
+	LOWERED_CUT,
+	MARKER_FAILURE,
+	GAP_RESTART,
+	FINISH_RESTART
+} CutCase;
+
 static char origin0[] = "dispatch_supervisor";
 static char origin1[] = "dispatch_supervisor_w1";
 static int reportFD;
+static int finishGateFD;
 static SupervisorCase scenario;
 
 
@@ -57,6 +69,22 @@ wait_shared(const uint64_t *field, uint64_t value)
 
 
 static bool
+wait_hold(const FollowShared *shared, uint64_t endpos)
+{
+	for (int attempt = 0; attempt < 500; attempt++)
+	{
+		if (shared_load(&shared->endpos) == endpos &&
+			shared_load(&shared->holdGeneration) > 0)
+		{
+			return true;
+		}
+		pg_usleep(10000L);
+	}
+	return false;
+}
+
+
+static bool
 wait_replay(DatabaseCatalog *catalog, uint64_t value)
 {
 	for (int attempt = 0; attempt < 500; attempt++)
@@ -77,24 +105,34 @@ wait_replay(DatabaseCatalog *catalog, uint64_t value)
 
 
 static void
-write_spool(const char *dirname)
+write_spool(const char *dirname, size_t count)
 {
 	SpoolWriter spool = { 0 };
-	const char begin[46] = { 'w', [25] = 'B', [33] = 2, [45] = 1 };
 	const char relation[] =
 		"w\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0"
 		"R\0\0\0\7" "public\0" "dispatch_supervisor\0" "d\0\1\1"
 													   "id\0\0\0\0\31\377\377\377\377";
-	const char insert[] = {
-		'w', [25] = 'I', 0, 0, 0, 7, 'N', 0, 1, 't', 0, 0, 0, 1, 'a'
-	};
-	const char commit[51] = { 'w', [8] = 3, [25] = 'C', [34] = 2, [42] = 3 };
-	check(spool_writer_open(&spool, dirname, 7, 1, 0, 0, 0) &&
-		  spool_writer_message(&spool, begin, sizeof(begin)) &&
-		  spool_writer_message(&spool, relation, sizeof(relation) - 1) &&
-		  spool_writer_message(&spool, insert, sizeof(insert)) &&
-		  spool_writer_message(&spool, commit, sizeof(commit)) &&
-		  spool_writer_flush(&spool), "sync the supervisor fixture spool");
+	const char starts[] = { 2, 5, 8, 12 };
+	const char ends[] = { 3, 7, 9, 13 };
+	check(count <= lengthof(ends) &&
+		  spool_writer_open(&spool, dirname, 7, 1, 0, 0, 0),
+		  "open the supervisor fixture spool");
+	for (size_t i = 0; i < count; i++)
+	{
+		const char begin[46] = { 'w', [25] = 'B', [33] = starts[i], [45] = i + 1 };
+		const char insert[] = {
+			'w', [25] = 'I', 0, 0, 0, 7, 'N', 0, 1, 't', 0, 0, 0, 1, 'a' + i
+		};
+		const char commit[51] = {
+			'w', [8] = ends[i], [25] = 'C', [34] = starts[i], [42] = ends[i]
+		};
+		check(spool_writer_message(&spool, begin, sizeof(begin)) &&
+			  (i != 0 || spool_writer_message(&spool, relation, sizeof(relation) - 1)) &&
+			  spool_writer_message(&spool, insert, sizeof(insert)) &&
+			  spool_writer_message(&spool, commit, sizeof(commit)),
+			  "write a supervisor fixture transaction");
+	}
+	check(spool_writer_flush(&spool), "sync the supervisor fixture spool");
 	spool_writer_close(&spool);
 }
 
@@ -116,6 +154,28 @@ read_proc(const char *path, char *buf, size_t size)
 	}
 	buf[bytes] = '\0';
 	return true;
+}
+
+
+static bool
+wait_children_reaped(pid_t supervisor)
+{
+	char path[MAXPGPATH];
+	char children[BUFSIZE];
+	sformat(path, sizeof(path), "/proc/%d/task/%d/children", supervisor, supervisor);
+	for (int attempt = 0; attempt < 500; attempt++)
+	{
+		if (!read_proc(path, children, sizeof(children)))
+		{
+			return false;
+		}
+		if (children[0] == '\0')
+		{
+			return true;
+		}
+		pg_usleep(10000L);
+	}
+	return false;
 }
 
 
@@ -232,20 +292,57 @@ receive_fixture(StreamSpecs *specs)
 
 
 static bool
-wait_supervisor(pid_t supervisor)
+wait_supervisor(pid_t supervisor, int code)
 {
 	int status = 0;
 	for (int attempt = 0; attempt < 1500; attempt++)
 	{
 		if (waitpid(supervisor, &status, WNOHANG) == supervisor)
 		{
-			return WIFEXITED(status) && WEXITSTATUS(status) == 2;
+			return WIFEXITED(status) && WEXITSTATUS(status) == code;
 		}
 		pg_usleep(10000L);
 	}
 	(void) kill(-supervisor, SIGKILL);
 	(void) waitpid(supervisor, NULL, 0);
 	return false;
+}
+
+
+static pid_t
+fork_supervisor(CopyDataSpec *copy, StreamSpecs *specs, int report)
+{
+	alarm(0);
+	pid_t supervisor = fork();
+	check(supervisor >= 0, "fork the supervisor entry point");
+	if (supervisor == 0)
+	{
+		if (report >= 0)
+		{
+			(void) close(report);
+		}
+		if (setpgid(0, 0) != 0)
+		{
+			_exit(3);
+		}
+		_exit(follow_supervise_single_slot(copy, specs) ? 0 : 2);
+	}
+	(void) setpgid(supervisor, supervisor);
+	return supervisor;
+}
+
+
+static bool
+supervisor_reaped(pid_t supervisor, int code)
+{
+	bool exited = wait_supervisor(supervisor, code);
+	bool reaped = kill(-supervisor, 0) != 0 && errno == ESRCH;
+	if (!reaped)
+	{
+		(void) kill(-supervisor, SIGKILL);
+	}
+	alarm(15);
+	return exited && reaped;
 }
 
 
@@ -358,7 +455,7 @@ test_supervisor(ConnStrings *connections, PGSQL *target, SupervisorCase testCase
 			"begin select raise(abort, 'unexpected first checkpoint'); end", guard);
 	check(catalog_execute(&catalog, trigger) && catalog_close(&catalog),
 		  "install the first checkpoint guard");
-	write_spool(specs.paths.dir);
+	write_spool(specs.paths.dir, 1);
 	char *before = NULL;
 	long beforeSize = 0;
 	if (refuse)
@@ -372,34 +469,16 @@ test_supervisor(ConnStrings *connections, PGSQL *target, SupervisorCase testCase
 		  "create the bounded receiver report pipe");
 	reportFD = report[1];
 	scenario = testCase;
-	alarm(0);
-	pid_t supervisor = fork();
-	check(supervisor >= 0, "fork the supervisor entry point");
-	if (supervisor == 0)
-	{
-		(void) close(report[0]);
-		if (setpgid(0, 0) != 0)
-		{
-			_exit(3);
-		}
-		_exit(follow_supervise_single_slot(&copy, &specs) ? 0 : 2);
-	}
-	(void) setpgid(supervisor, supervisor);
+	pid_t supervisor = fork_supervisor(&copy, &specs, report[0]);
 	(void) close(report[1]);
 	bool enabled = testCase != RESUME_ACCEPTED || enable_resume_apply(&specs, report[0]);
 	if (!enabled)
 	{
 		(void) kill(-supervisor, SIGKILL);
 	}
-	bool failed = wait_supervisor(supervisor);
-	bool reaped = kill(-supervisor, 0) != 0 && errno == ESRCH;
-	if (!reaped)
-	{
-		(void) kill(-supervisor, SIGKILL);
-	}
-	alarm(15);
+	bool failed = supervisor_reaped(supervisor, 2);
 	check(enabled, "serve SET_APPLY over TCP while valid resumed receive remains held");
-	check(failed && reaped, "return an error and reap every follow process");
+	check(failed, "return an error and reap every follow process");
 	char event = 0;
 	ssize_t reported = read(report[0], &event, 1);
 	check(refuse ? reported == 0 : reported == 1 && event == testCase,
@@ -437,6 +516,495 @@ test_supervisor(ConnStrings *connections, PGSQL *target, SupervisorCase testCase
 }
 
 
+static void
+record_receive_cut(StreamSpecs *specs, uint64_t endpos, uint64_t flushed)
+{
+	specs->private.doneLSN = endpos;
+	check(sentinel_update_write_flush_lsn(specs->sourceDB, flushed, flushed) &&
+		  stream_record_receive_end(specs, flushed), "record the durable receive finish");
+}
+
+
+static bool
+publish_receive_cut(StreamSpecs *specs, uint64_t endpos, uint64_t confirm,
+					uint64_t flushed)
+{
+	record_receive_cut(specs, endpos, flushed);
+	shared_store(&specs->shared->confirmLSN, confirm);
+	shared_store(&specs->shared->doneLSN, endpos);
+	return true;
+}
+
+
+static bool
+wait_for_blocked_insert(PGSQL *blocker, char *uri)
+{
+	PGSQL observer = { 0 };
+	if (!pgsql_init(&observer, uri, PGSQL_CONN_TARGET))
+	{
+		return false;
+	}
+	char query[BUFSIZE];
+	sformat(query, sizeof(query),
+			"select exists(select 1 from pg_stat_activity "
+			"where %d = any(pg_blocking_pids(pid)))", PQbackendPID(blocker->connection));
+	for (int attempt = 0; attempt < 500; attempt++)
+	{
+		SingleValueResultContext result = { .resultType = PGSQL_RESULT_BOOL };
+		if (!pgsql_execute_with_params(&observer, query, 0, NULL, NULL, &result,
+									   &parseSingleValueResult) || !result.parsedOk)
+		{
+			return false;
+		}
+		if (result.boolVal)
+		{
+			return true;
+		}
+		pg_usleep(10000L);
+	}
+	return false;
+}
+
+
+static bool
+receive_lowered_cut(StreamSpecs *specs)
+{
+	FollowShared *shared = specs->shared;
+	DatabaseCatalog *catalog = specs->sourceDB;
+	PGSQL blocker = { 0 };
+	check(pipeline_state_start(catalog, "receive", 1) &&
+		  pgsql_init(&blocker, specs->connStrings->target_pguri, PGSQL_CONN_TARGET) &&
+		  pgsql_begin(&blocker) &&
+		  pgsql_execute(&blocker, "insert into public.dispatch_supervisor values ('b')"),
+		  "block the second transaction on its unique key");
+	shared_store(&shared->durableSeq, 1);
+	shared_store(&shared->receiveReady, 1);
+	check(wait_replay(catalog, 3), "store an intervening W before lowering endpos");
+	shared_store(&shared->durableSeq, 3);
+	check(wait_shared(&shared->workers[1].progress, 9) &&
+		  wait_for_blocked_insert(&blocker, specs->connStrings->target_pguri) &&
+		  shared_load(&shared->workers[0].progress) == 3 &&
+		  shared_load(&shared->lowWaterMark) == 3 &&
+		  sentinel_update_endpos(catalog, 5),
+		  "lower endpos below one worker while the other holds back W");
+	check(wait_hold(shared, 5),
+		  "observe the hold before releasing the earlier commit");
+	shared_store(&shared->durableSeq, 4);
+	check(pgsql_rollback(&blocker), "release the earlier commit during the cut hold");
+	return publish_receive_cut(specs, 5, 5, 13);
+}
+
+
+static bool
+receive_quiet_cut(StreamSpecs *specs)
+{
+	check(pipeline_state_start(specs->sourceDB, "receive", 1), "start quiet receive");
+	shared_store(&specs->shared->durableSeq, 2);
+	shared_store(&specs->shared->receiveReady, 1);
+	return publish_receive_cut(specs, 6, 5, 7);
+}
+
+
+static bool
+read_event(int fd, void *value, size_t size)
+{
+	struct pollfd ready = { .fd = fd, .events = POLLIN };
+	return poll(&ready, 1, 5000) == 1 && read(fd, value, size) == (ssize_t) size;
+}
+
+
+static bool
+receive_restart_fixture(StreamSpecs *specs)
+{
+	FollowShared *shared = specs->shared;
+	DatabaseCatalog *catalog = specs->sourceDB;
+	CopyDBSentinel sentinel = { 0 };
+	check(sentinel_get(catalog, &sentinel) &&
+		  pipeline_state_start(catalog, "receive", 1),
+		  "start receive at the current endpos");
+	uint64_t endpos = sentinel.endpos;
+	if (endpos == 6)
+	{
+		shared_store(&shared->durableSeq, 2);
+		shared_store(&shared->receiveReady, 1);
+		check(wait_replay(catalog, 3), "store W before the final endpos change");
+		record_receive_cut(specs, 6, 7);
+		char release = 0;
+		check(write(reportFD, &endpos, sizeof(endpos)) == sizeof(endpos) &&
+			  read_event(finishGateFD, &release, 1),
+			  "wait for the terminal catalog writer gate");
+		shared_store(&shared->confirmLSN, 5);
+		shared_store(&shared->doneLSN, 6);
+		return true;
+	}
+	check(write(reportFD, &endpos, sizeof(endpos)) == sizeof(endpos),
+		  "report the receive cohort endpos");
+	shared_store(&shared->durableSeq, endpos == 12 ? 1 : (endpos == 4 ? 2 : 3));
+	shared_store(&shared->receiveReady, 1);
+	if (endpos == 12)
+	{
+		check(wait_shared(&shared->cut, 12) && wait_replay(catalog, 3) &&
+			  shared_load(&shared->assignedSeq) == 1 && sentinel_update_endpos(catalog,
+																			   5),
+			  "lower a published cut while its intervening WAL is absent");
+		return wait_shared(&shared->stop, 1);
+	}
+	check(endpos == 4 || endpos == 5 || endpos == 9,
+		  "restart receive at the replacement endpos");
+	return publish_receive_cut(specs, endpos, endpos, endpos == 4 ? 7 : 9);
+}
+
+
+static bool
+target_at_cut(PGSQL *target, uint64_t confirm, const char *rows)
+{
+	uint64_t progress0 = 0;
+	uint64_t progress1 = 0;
+	SingleValueResultContext result = { .resultType = PGSQL_RESULT_BOOL };
+	const char *params[] = { rows };
+	return pgsql_replication_origin_progress(target, origin0, true, &progress0) &&
+		   pgsql_replication_origin_progress(target, origin1, true, &progress1) &&
+		   progress0 == confirm && progress1 == confirm &&
+		   pgsql_execute_with_params(target,
+									 "select coalesce(string_agg(id, '' order by id), '') = $1 "
+									 "from public.dispatch_supervisor",
+									 1, NULL, params, &result, &parseSingleValueResult) &&
+		   result.parsedOk && result.boolVal;
+}
+
+
+static bool
+replace_finishing_endpos(DatabaseCatalog *catalog, PGSQL *target,
+						 pid_t supervisor, int report, int release)
+{
+	uint64_t endpos = 0;
+	if (!read_event(report, &endpos, sizeof(endpos)) || endpos != 6 ||
+		!catalog_open(catalog) || !catalog_begin(catalog, true))
+	{
+		return false;
+	}
+	bool ready = write(release, "g", 1) == 1;
+#if defined(__linux__)
+	ready = ready && wait_children_reaped(supervisor);
+#else
+	(void) supervisor;
+	for (int attempt = 0; ready && attempt < 500 && !target_at_cut(target, 5, "a");
+		 attempt++)
+	{
+		pg_usleep(10000L);
+	}
+#endif
+
+	/* The writer transaction blocks an old marker while the workers settle. */
+	bool updated = ready && target_at_cut(target, 5, "a") &&
+				   catalog_execute(catalog,
+								   "update sentinel set endpos = '0/4' where id = 1");
+	bool committed = updated ? catalog_commit(catalog) : catalog_rollback(catalog);
+	bool closed = catalog_close(catalog);
+	return updated && committed && closed;
+}
+
+
+static void
+check_terminal(DatabaseCatalog *catalog, uint64_t endpos,
+			   const FollowCheckpoint *expected, bool failMarker)
+{
+	CopyDBSentinel sentinel = { 0 };
+	FollowCheckpoint checkpoint = { 0 };
+	PipelineStateEntry apply = { 0 };
+	check(catalog_open(catalog) && sentinel_get(catalog, &sentinel) &&
+		  sentinel.endpos == endpos && sentinel.replay_lsn == expected->lowWaterMark &&
+		  sentinel_get_checkpoint(catalog, 2, &checkpoint) &&
+		  checkpoint.lowWaterMark == expected->lowWaterMark &&
+		  checkpoint.required[0] == expected->required[0] &&
+		  checkpoint.required[1] == expected->required[1] &&
+		  pipeline_state_get(catalog, "apply", &apply) &&
+		  (failMarker ? !streq(apply.run_state, "done") && apply.run_end_lsn == 0 :
+		   streq(apply.run_state, "done") && apply.run_end_lsn == endpos) &&
+		  catalog_close(catalog),
+		  "record exact endpos separately from W and worker floors");
+}
+
+
+static void
+check_cut_assignments(const char *dirname, size_t count, bool parallel,
+					  FollowCheckpoint *expected)
+{
+	DispatchLogReader log;
+	SpoolAssignmentRecord record;
+	bool found = false;
+	const uint64_t ends[] = { 3, 7, 9 };
+	const unsigned int workers[] = { 0, 0, 1 };
+	*expected = (FollowCheckpoint) {
+		.lowWaterMark = 1, .required = {
+			1, 1
+		}
+	};
+	check(count <= lengthof(ends) && dispatch_log_open(&log, dirname, 1),
+		  "open the cut assignment log");
+	for (size_t i = 0; i < count; i++)
+	{
+		check(dispatch_log_next(&log, UINT64_MAX, &record, &found) && found &&
+			  record.seq == i + 1 && record.endLSN == ends[i] && record.worker < 2 &&
+			  (!parallel || record.worker == workers[i]),
+			  "retain the complete cut assignment prefix");
+		expected->lowWaterMark = record.endLSN;
+		expected->required[record.worker] = record.endLSN;
+	}
+	check(dispatch_log_next(&log, UINT64_MAX, &record, &found) && !found,
+		  "leave the durable transaction above the cut unassigned");
+	dispatch_log_close(&log);
+}
+
+
+static void
+reset_target(PGSQL *target, char *lsn)
+{
+	check(pgsql_execute(target, "truncate public.dispatch_supervisor") &&
+		  pgsql_replication_origin_drop(target, origin0) &&
+		  pgsql_replication_origin_drop(target, origin1) &&
+		  pgsql_replication_origin_create(target, origin0) &&
+		  pgsql_replication_origin_create(target, origin1) &&
+		  pgsql_replication_origin_advance(target, origin0, lsn) &&
+		  pgsql_replication_origin_advance(target, origin1, lsn),
+		  "reset the target rows and origins before the cut");
+}
+
+
+static void
+test_cut(ConnStrings *connections, PGSQL *target, CutCase testCase)
+{
+	reset_target(target, "0/1");
+	DatabaseCatalog catalog = { .type = DATABASE_CATALOG_TYPE_SOURCE };
+	CopyDataSpec copy = { .walWorkers = 2, .followMode = FOLLOW_MODE_PERFORMANCE };
+	bool failMarker = testCase == MARKER_FAILURE;
+	bool lowered = testCase == LOWERED_CUT || failMarker;
+	bool gap = testCase == GAP_RESTART;
+	bool finishRestart = testCase == FINISH_RESTART;
+	StreamSpecs specs = {
+		.sourceDB = &catalog, .connStrings = connections, .walWorkers = 2,
+		.followMode = FOLLOW_MODE_PERFORMANCE, .mode = STREAM_MODE_CATCHUP,
+		.origin = "dispatch_supervisor", .slot.plugin = STREAM_PLUGIN_PGOUTPUT,
+		.paths.dir = "/tmp/dispatch-supervisor-cut-XXXXXX", .startpos = 1,
+		.endpos = lowered ? 0 : (gap ? 12 : 6),
+		.prefetch = { .name = "receive", .command = lowered ? receive_lowered_cut :
+													receive_quiet_cut }
+	};
+	int report[2] = { -1, -1 };
+	int gate[2] = { -1, -1 };
+	if (gap || finishRestart)
+	{
+		check(pipe(report) == 0 && fcntl(report[0], F_SETFL, O_NONBLOCK) == 0,
+			  "create the bounded receive cohort report pipe");
+		reportFD = report[1];
+		specs.prefetch.command = receive_restart_fixture;
+	}
+	if (finishRestart)
+	{
+		check(pipe(gate) == 0, "create the terminal writer gate pipe");
+		finishGateFD = gate[0];
+	}
+	check(mkdtemp(specs.paths.dir) != NULL, "create the cut fixture directory");
+	sformat(catalog.dbfile, sizeof(catalog.dbfile), "%s/source.db", specs.paths.dir);
+	check(catalog_init(&catalog) && sentinel_setup(&catalog, 1, specs.endpos, false) &&
+		  sentinel_update_apply(&catalog, true) &&
+		  catalog_write_wal_workers(&catalog, 2, "performance", NULL, 0),
+		  "initialize the sentinel for the cut fixture");
+	if (failMarker)
+	{
+		check(catalog_execute(&catalog,
+							  "create trigger reject_done before update on pipeline_state "
+							  "when new.process_name = 'apply' and new.run_state = 'done' "
+							  "begin select raise(abort, 'reject cut marker'); end"),
+			  "make the terminal marker write fail");
+	}
+	if (finishRestart)
+	{
+		check(catalog_execute(&catalog,
+							  "create trigger reject_stale_cut before insert on pipeline_state "
+							  "when new.process_name = 'apply' and new.run_state = 'done' "
+							  "and new.run_end_lsn = '0/6' "
+							  "begin select raise(abort, 'reject stale cut marker'); end"),
+			  "reject a stale terminal marker for the superseded endpos");
+	}
+	check(catalog_close(&catalog), "close the cut fixture catalog before forking");
+	write_spool(specs.paths.dir, lowered ? 4 : (gap ? 3 : 2));
+	pid_t supervisor = fork_supervisor(&copy, &specs, report[0]);
+	if (finishRestart)
+	{
+		(void) close(gate[0]);
+		(void) close(report[1]);
+		bool updated = replace_finishing_endpos(&catalog, target, supervisor, report[0],
+												gate[1]);
+		(void) close(gate[1]);
+		if (!updated)
+		{
+			(void) kill(-supervisor, SIGKILL);
+		}
+		bool reaped = supervisor_reaped(supervisor, 0);
+		uint64_t newEndpos = 0;
+		check(updated && reaped && read(report[0], &newEndpos, sizeof(newEndpos)) ==
+			  sizeof(newEndpos) && newEndpos == 4,
+			  "restart the finished worker cohort without writing its stale marker");
+		(void) close(report[0]);
+	}
+	else
+	{
+		check(supervisor_reaped(supervisor, failMarker ? 2 : 0),
+			  "finish at the cut only when the marker can be written, and reap every process");
+	}
+	FollowCheckpoint expected;
+	check_cut_assignments(specs.paths.dir, lowered ? 3 : 1, lowered, &expected);
+	check(target_at_cut(target, lowered ? 9 : 5, lowered ? "abc" : "a"),
+		  "commit exactly the target prefix and flush both origins at the confirm position");
+	if (failMarker)
+	{
+		expected = (FollowCheckpoint) {
+			.lowWaterMark = 3, .required = {
+				3, 1
+			}
+		};
+	}
+	check_terminal(&catalog, finishRestart ? 4 : (lowered || gap ? 5 : 6),
+				   &expected, failMarker);
+
+	if (gap)
+	{
+		check(catalog_open(&catalog) && sentinel_update_endpos(&catalog, 9) &&
+			  catalog_close(&catalog),
+			  "raise endpos across the previously unassigned gap");
+		copy.resume = true;
+		specs.resume = true;
+		specs.endpos = 9;
+		pid_t resumed = fork_supervisor(&copy, &specs, report[0]);
+		(void) close(report[1]);
+		check(supervisor_reaped(resumed, 0),
+			  "finish the raised endpos in a resumed cohort");
+		const uint64_t cohorts[] = { 12, 5, 9 };
+		uint64_t events[lengthof(cohorts) + 1];
+		check(read(report[0], events, sizeof(events)) == sizeof(cohorts) &&
+			  memcmp(events, cohorts, sizeof(cohorts)) == 0,
+			  "use a new receive cohort at each replacement endpos");
+		(void) close(report[0]);
+		check_cut_assignments(specs.paths.dir, 3, false, &expected);
+		check(target_at_cut(target, 9, "abc"), "apply the intervening WAL exactly once");
+		check_terminal(&catalog, 9, &expected, false);
+	}
+	(void) semaphore_finish(&catalog.sema);
+	check(rmtree(specs.paths.dir, true), "remove the cut fixture directory");
+}
+
+
+static bool
+receive_bootstrap_cut(StreamSpecs *specs)
+{
+	FollowShared *shared = specs->shared;
+	DatabaseCatalog *catalog = specs->sourceDB;
+	CopyDBSentinel sentinel = { 0 };
+	check(sentinel_get(catalog, &sentinel) && sentinel.apply &&
+		  shared_load(&shared->prefetchFeedback) == 0 && startLogicalStreaming(specs),
+		  "start the live pgoutput receiver with bootstrap feedback held");
+	check(shared_load(&shared->doneLSN) == sentinel.endpos &&
+		  shared_load(&shared->confirmLSN) == sentinel.endpos &&
+		  shared_load(&shared->durableSeq) == 0,
+		  "receive exact endpos below the live slot creation point without eligible WAL");
+	check(wait_shared(&shared->workers[0].progress, sentinel.startpos) &&
+		  wait_shared(&shared->workers[1].progress, sentinel.startpos) &&
+		  wait_shared(&shared->cut, sentinel.startpos) && shared_load(&shared->go) == 0 &&
+		  shared_load(&shared->assignedSeq) == 0 && shared_load(&shared->lowWaterMark) ==
+		  0 &&
+		  sentinel_get(catalog, &sentinel) && sentinel.replay_lsn == 0,
+		  "hold the first W and keep the worker gate closed before finish");
+
+	PGSQL source = { 0 };
+	uint64_t flushed = 0;
+	check(pgsql_init(&source, specs->connStrings->source_pguri, PGSQL_CONN_SOURCE) &&
+		  pgsql_server_version(&source) &&
+		  pgsql_current_wal_flush_lsn(&source, &flushed) && flushed > sentinel.startpos,
+		  "flush unpublished source WAL above the slot creation point");
+
+	/* The first keepalive can end the live receive at the creation point. */
+	LogicalTrackLSN tracking = { .written_lsn = flushed, .flushed_lsn = flushed };
+	LogicalStreamContext feedback = {
+		.private = &specs->private, .tracking = &tracking, .forceFeedback = true
+	};
+	check(streamFeedback(&feedback) && tracking.written_lsn == flushed &&
+		  tracking.flushed_lsn == sentinel.startpos,
+		  "cap held source feedback at the recorded slot flush position");
+	return true;
+}
+
+
+static void
+test_bootstrap_cut(ConnStrings *connections, PGSQL *target)
+{
+	DatabaseCatalog catalog = { .type = DATABASE_CATALOG_TYPE_SOURCE };
+	ConnStrings slotConnections = *connections;
+	slotConnections.source_pguri = connections->target_pguri;
+	CopyDataSpec copy = {
+		.walWorkers = 2, .followMode = FOLLOW_MODE_PERFORMANCE, .resume = true
+	};
+	StreamSpecs specs = {
+		.sourceDB = &catalog, .connStrings = &slotConnections, .walWorkers = 2,
+		.followMode = FOLLOW_MODE_PERFORMANCE, .mode = STREAM_MODE_CATCHUP,
+		.origin = "dispatch_supervisor", .slot.plugin = STREAM_PLUGIN_PGOUTPUT,
+		.slot.slotName = "dispatch_supervisor_cut",
+		.slot.publicationName = "dispatch_supervisor_cut",
+		.paths.dir = "/tmp/dispatch-supervisor-bootstrap-XXXXXX",
+		.pipe_rt = { -1, -1 }, .maxReplayDBSize = 1024 * 1024, .resume = true,
+		.prefetch = { .name = "receive", .command = receive_bootstrap_cut }
+	};
+	specs.pluginOptions = (KeyVal) {
+		.count = 2, .keywords = { "proto_version", "publication_names" },
+		.values = { "1", specs.slot.publicationName }
+	};
+	LogicalStreamClient stream = { 0 };
+	check(mkdtemp(specs.paths.dir) != NULL &&
+		  pgsql_execute(target, "create publication dispatch_supervisor_cut") &&
+		  buildReplicationURI(slotConnections.source_pguri,
+							  &slotConnections.logrep_pguri) &&
+		  pgsql_init_stream(&stream, slotConnections.logrep_pguri, specs.paths.dir,
+							specs.slot.plugin, specs.slot.slotName, 0, 0) &&
+		  pgsql_create_logical_replication_slot(&stream, &specs.slot) && specs.slot.lsn >
+		  1,
+		  "create a live source slot and capture its consistent point");
+	pgsql_finish(&stream.pgsql);
+	char consistent[PG_LSN_MAXLENGTH];
+	sformat(consistent, sizeof(consistent), "%X/%X", LSN_FORMAT_ARGS(specs.slot.lsn));
+	reset_target(target, consistent);
+	specs.startpos = specs.slot.lsn;
+	specs.endpos = specs.startpos - 1;
+	sformat(catalog.dbfile, sizeof(catalog.dbfile), "%s/source.db", specs.paths.dir);
+	check(catalog_init(&catalog) &&
+		  sentinel_setup(&catalog, specs.startpos, specs.endpos, false) &&
+		  sentinel_update_apply(&catalog, true) &&
+		  catalog_write_wal_workers(&catalog, 2, "performance", NULL, 0) &&
+		  catalog_write_replication_slot(&catalog, &specs.slot) && catalog_close(
+			  &catalog),
+		  "record the creation point beside the held first checkpoint");
+	pid_t supervisor = fork_supervisor(&copy, &specs, -1);
+	check(supervisor_reaped(supervisor, 0), "finish a corroborated empty bootstrap cut");
+	FollowCheckpoint expected = {
+		.lowWaterMark = specs.startpos, .required = { specs.startpos, specs.startpos }
+	};
+	check_terminal(&catalog, specs.endpos, &expected, false);
+	uint64_t assigned = 0;
+	uint64_t slotLSN = 0;
+	bool exists = false;
+	check(dispatch_checkpoint_bound(specs.paths.dir, specs.startpos, 2, &assigned) &&
+		  assigned == 0 && target_at_cut(target, specs.startpos, "") &&
+		  pgsql_server_version(target) &&
+		  pgsql_replication_slot_exists(target, specs.slot.slotName, &exists, &slotLSN) &&
+		  exists && slotLSN == specs.startpos &&
+		  pgsql_drop_replication_slot(target, specs.slot.slotName) &&
+		  pgsql_execute(target, "drop publication dispatch_supervisor_cut"),
+		  "finish the held bootstrap without assigning WAL, changing rows, or moving the slot");
+	free(slotConnections.logrep_pguri);
+	(void) semaphore_finish(&catalog.sema);
+	check(rmtree(specs.paths.dir, true), "remove the bootstrap cut fixture directory");
+}
+
+
 int
 main(int argc, char **argv)
 {
@@ -464,6 +1032,14 @@ main(int argc, char **argv)
 		  "settle the live origins for both resume cases");
 	test_supervisor(&connections, &target, RESUME_ACCEPTED);
 	test_supervisor(&connections, &target, RESUME_REFUSED);
+	check(setenv("PGCOPYDB_APPLY_GROUP_TXNS", "1", 1) == 0,
+		  "commit each cut fixture transaction separately");
+	test_cut(&connections, &target, QUIET_CUT);
+	test_cut(&connections, &target, LOWERED_CUT);
+	test_cut(&connections, &target, MARKER_FAILURE);
+	test_cut(&connections, &target, GAP_RESTART);
+	test_cut(&connections, &target, FINISH_RESTART);
+	test_bootstrap_cut(&connections, &target);
 	check(pgsql_replication_origin_drop(&target, origin0) &&
 		  pgsql_replication_origin_drop(&target, origin1) &&
 		  pgsql_execute(&target, "drop table public.dispatch_supervisor"),

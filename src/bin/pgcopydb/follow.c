@@ -2699,7 +2699,12 @@ typedef struct SingleSlotFollow
 	FollowCheckpoint checkpoint;
 	FollowCheckpointCursor cursor;
 	instr_time lastStore;
+	uint64_t endpos;
+	uint64_t generation;
+	uint64_t cut;
 	bool endposInitialized;
+	bool closeHold;
+	bool restart;
 } SingleSlotFollow;
 
 typedef enum
@@ -2708,6 +2713,13 @@ typedef enum
 	FOLLOW_CHECKPOINT_READY,
 	FOLLOW_CHECKPOINT_BOOTSTRAP_HELD
 } FollowCheckpointStartup;
+
+typedef enum
+{
+	FOLLOW_ROUND_FAILED,
+	FOLLOW_ROUND_RESTART,
+	FOLLOW_ROUND_DONE
+} FollowRound;
 
 
 static bool
@@ -2801,7 +2813,8 @@ follow_single_slot_receive(SingleSlotFollow *follow)
 		bool ok = shared_wait(specs->shared, &specs->shared->startReceive, 1, parent) &&
 				  catalog_open(specs->sourceDB) &&
 				  specs->prefetch.command(specs);
-		exit(ok ? EXIT_CODE_QUIT : EXIT_CODE_INTERNAL_ERROR);
+		exit(ok && get_current_signal(0) == 0 ? EXIT_CODE_QUIT :
+			 EXIT_CODE_INTERNAL_ERROR);
 	}
 	return child > 0;
 }
@@ -2827,7 +2840,8 @@ follow_single_slot_workers(SingleSlotFollow *follow)
 			(void) set_ps_title(title);
 
 			bool ok = stream_apply_worker(specs, worker->index, worker->origin, parent);
-			exit(ok ? EXIT_CODE_QUIT : EXIT_CODE_INTERNAL_ERROR);
+			exit(ok && get_current_signal(0) == 0 ? EXIT_CODE_QUIT :
+				 EXIT_CODE_INTERNAL_ERROR);
 		}
 	}
 	return true;
@@ -2862,7 +2876,8 @@ follow_single_slot_dispatch(SingleSlotFollow *follow)
 							 PGSQL_CONN_TARGET) &&
 				  dispatch_run(&options);
 		pgsql_finish(&target);
-		exit(ok ? EXIT_CODE_QUIT : EXIT_CODE_INTERNAL_ERROR);
+		exit(ok && get_current_signal(0) == 0 ? EXIT_CODE_QUIT :
+			 EXIT_CODE_INTERNAL_ERROR);
 	}
 	return child > 0;
 }
@@ -2871,28 +2886,58 @@ follow_single_slot_dispatch(SingleSlotFollow *follow)
 static bool
 follow_single_slot_healthy(SingleSlotFollow *follow)
 {
-	if (asked_to_stop || asked_to_stop_fast || asked_to_quit)
+	if (get_current_signal(0) != 0)
 	{
 		log_warn("Single-slot follow was asked to stop");
 		return false;
 	}
 
+	FollowShared *shared = follow->specs->shared;
 	for (unsigned int i = 0; i < follow->count + 2; i++)
 	{
 		FollowSubProcess *process = follow->children[i];
-		if (process->pid > 0)
+		if (process->pid <= 0)
 		{
-			if (!follow_wait_pid(process->pid, &process->exited,
-								 &process->returnCode, &process->sig))
-			{
-				return false;
-			}
-			if (process->exited)
-			{
-				log_error("Single-slot %s process %d exited early (code %d, signal %d)",
-						  process->name, process->pid, process->returnCode, process->sig);
-				return false;
-			}
+			continue;
+		}
+		if (!process->exited &&
+			!follow_wait_pid(process->pid, &process->exited,
+							 &process->returnCode, &process->sig))
+		{
+			return false;
+		}
+		if (!process->exited)
+		{
+			continue;
+		}
+
+		bool expected = false;
+		uint64_t finish = shared_load(&shared->finishLSN);
+		if (i == 0)
+		{
+			uint64_t done = shared_load(&shared->doneLSN);
+			uint64_t confirm = shared_load(&shared->confirmLSN);
+			expected = shared_load(&shared->receiveReady) &&
+					   ((done != InvalidXLogRecPtr &&
+						 confirm != InvalidXLogRecPtr && confirm <= done) ||
+						shared_load(&shared->receiveSuperseded));
+		}
+		else if (i == 1)
+		{
+			expected = finish != InvalidXLogRecPtr && shared_load(&shared->stop);
+		}
+		else if (finish != InvalidXLogRecPtr)
+		{
+			const FollowWorkerProgress *worker = &shared->workers[i - 2];
+			expected = shared_load(&worker->finished) &&
+					   shared_load(&worker->progress) >= finish;
+		}
+
+		if (!expected || process->returnCode != EXIT_CODE_QUIT || process->sig != 0)
+		{
+			log_error("Single-slot %s process %d exited early (code %d, signal %d)",
+					  process->name, process->pid, process->returnCode, process->sig);
+			return false;
 		}
 	}
 	return true;
@@ -3033,7 +3078,9 @@ follow_single_slot_progress(SingleSlotFollow *follow, FollowWorkerProgress *prog
 	bool all = true;
 	for (unsigned int k = 0; k < follow->count; k++)
 	{
-		progress[k].progress = shared_load(&follow->specs->shared->workers[k].progress);
+		const FollowWorkerProgress *worker = &follow->specs->shared->workers[k];
+		progress[k].holdGeneration = shared_load(&worker->holdGeneration);
+		progress[k].progress = shared_load(&worker->progress);
 		all = all && progress[k].progress != InvalidXLogRecPtr;
 	}
 	return all;
@@ -3133,30 +3180,226 @@ follow_single_slot_start_checkpoint(SingleSlotFollow *follow,
 }
 
 
+static void
+follow_single_slot_hold(SingleSlotFollow *follow)
+{
+	shared_store(&follow->specs->shared->holdGeneration, ++follow->generation);
+}
+
+
 static bool
-follow_single_slot_run(SingleSlotFollow *follow)
+follow_single_slot_refresh_endpos(SingleSlotFollow *follow)
+{
+	StreamSpecs *specs = follow->specs;
+	if (!sentinel_get(specs->sourceDB, &specs->sentinel))
+	{
+		return false;
+	}
+
+	uint64_t endpos = specs->sentinel.endpos;
+	if (endpos != follow->endpos)
+	{
+		follow->endpos = endpos;
+		shared_store(&specs->shared->endpos, endpos);
+		if (follow->closeHold || endpos == InvalidXLogRecPtr)
+		{
+			follow->restart = true;
+		}
+		else
+		{
+			follow_single_slot_hold(follow);
+		}
+	}
+	return true;
+}
+
+
+static bool
+follow_single_slot_bootstrap(SingleSlotFollow *follow)
+{
+	StreamSpecs *specs = follow->specs;
+	ReplicationSlot slot = { 0 };
+	if (!catalog_read_replication_slot(specs->sourceDB, &slot) ||
+		slot.lsn != follow->checkpoint.lowWaterMark || slot.plugin !=
+		specs->slot.plugin ||
+		IS_EMPTY_STRING_BUFFER(slot.slotName) || !streq(slot.slotName,
+														specs->slot.slotName))
+	{
+		log_error("Could not corroborate the single-slot bootstrap position");
+		return false;
+	}
+	return true;
+}
+
+
+static FollowRound
+follow_single_slot_finish(SingleSlotFollow *follow, uint64_t confirm)
+{
+	StreamSpecs *specs = follow->specs;
+	FollowShared *shared = specs->shared;
+	uint64_t endpos = follow->endpos;
+	shared_store(&shared->finishLSN, confirm);
+
+	bool workersDone;
+	do {
+		if (!follow_single_slot_pause(follow) || !follow_single_slot_refresh_endpos(
+				follow))
+		{
+			return FOLLOW_ROUND_FAILED;
+		}
+		workersDone = true;
+		for (unsigned int k = 0; k < follow->count; k++)
+		{
+			workersDone = workersDone && follow->workers[k].process.exited;
+		}
+	} while (!workersDone);
+
+	shared_store(&shared->stop, 1);
+	while (follow->dispatcher.pid > 0 && !follow->dispatcher.exited)
+	{
+		if (!follow_single_slot_pause(follow) || !follow_single_slot_refresh_endpos(
+				follow))
+		{
+			return FOLLOW_ROUND_FAILED;
+		}
+	}
+
+	bool finished = false;
+	if (!follow_single_slot_healthy(follow) || !follow_single_slot_refresh_endpos(follow))
+	{
+		return FOLLOW_ROUND_FAILED;
+	}
+	if (follow->restart)
+	{
+		return FOLLOW_ROUND_RESTART;
+	}
+	if (!sentinel_finish_checkpoint(specs->sourceDB, follow->count,
+									&follow->checkpoint, endpos, &finished))
+	{
+		return FOLLOW_ROUND_FAILED;
+	}
+	if (!finished)
+	{
+		return FOLLOW_ROUND_RESTART;
+	}
+
+	log_info("Follow mode is now done, %u WAL workers reached endpos %X/%X, "
+			 "cut %X/%X, replay_lsn %X/%X",
+			 follow->count, LSN_FORMAT_ARGS(endpos), LSN_FORMAT_ARGS(follow->cut),
+			 LSN_FORMAT_ARGS(follow->checkpoint.lowWaterMark));
+	return FOLLOW_ROUND_DONE;
+}
+
+
+static FollowRound
+follow_single_slot_run(SingleSlotFollow *follow, bool bootstrapHeld,
+					   uint64_t *priorConfirm)
 {
 	StreamSpecs *specs = follow->specs;
 	FollowShared *shared = specs->shared;
 	FollowWorkerProgress progress[MAX_WAL_WORKERS] = { 0 };
 	uint64_t stored = follow->checkpoint.lowWaterMark;
 
-	while (follow_single_slot_pause(follow))
+	while (follow_single_slot_pause(follow) && follow_single_slot_refresh_endpos(follow))
 	{
-		uint64_t assignedSeq = shared_load(&shared->assignedSeq);
-		if (!follow_single_slot_progress(follow, progress) ||
-			!follow_checkpoint_walk(&follow->cursor, &follow->checkpoint, progress,
-									follow->count, assignedSeq))
+		uint64_t done = shared_load(&shared->doneLSN);
+		bool received = specs->prefetch.exited;
+		if (follow->restart ||
+			(received && (done != follow->endpos || shared_load(
+							  &shared->receiveSuperseded))) ||
+			(bootstrapHeld && (follow->endpos == InvalidXLogRecPtr || follow->endpos >
+							   stored)))
+		{
+			return FOLLOW_ROUND_RESTART;
+		}
+
+		if (!follow_single_slot_progress(follow, progress))
+		{
+			break;
+		}
+		uint64_t hold = shared_load(&shared->holdGeneration);
+		if (hold != 0)
+		{
+			uint64_t cut = InvalidXLogRecPtr;
+			FollowCutDecision decision = follow_cut_decide(follow->endpos, follow->cut,
+														   hold, progress, follow->count,
+														   &cut);
+			if (decision == FOLLOW_CUT_WAIT)
+			{
+				continue;
+			}
+			if (decision == FOLLOW_CUT_RESTART)
+			{
+				log_info("Restarting single-slot follow after its endpos was lowered");
+				return FOLLOW_ROUND_RESTART;
+			}
+			follow->cut = cut;
+			shared_store(&shared->cut, cut);
+			if (!follow->closeHold)
+			{
+				shared_store(&shared->holdGeneration, 0);
+			}
+		}
+
+		uint64_t assigned = shared_load(&shared->assignedSeq);
+		uint64_t durable = shared_load(&shared->durableSeq);
+		if (assigned > durable)
+		{
+			log_error("Single-slot assignment prefix exceeds the durable index");
+			break;
+		}
+		if (!follow_checkpoint_walk(&follow->cursor, &follow->checkpoint, progress,
+									follow->count, assigned))
 		{
 			break;
 		}
 
 		uint64_t watermark = follow->checkpoint.lowWaterMark;
-		shared_store(&shared->lowWaterMark, watermark);
+		if (!bootstrapHeld)
+		{
+			shared_store(&shared->lowWaterMark, watermark);
+		}
+		if (received)
+		{
+			bool covered = false;
+			if (!follow_checkpoint_cover_cut(&follow->cursor, follow->cut, durable,
+											 &covered))
+			{
+				break;
+			}
+			if (covered)
+			{
+				const SpoolIndexRecord *next = follow->cursor.scannedLSN > watermark ?
+											   &follow->cursor.reader.record : NULL;
+				uint64_t confirm = follow_cut_confirm(follow->cut, done,
+													  shared_load(&shared->confirmLSN),
+													  watermark, *priorConfirm, next);
+				if (confirm == InvalidXLogRecPtr)
+				{
+					log_error("Could not prove single-slot receive through the cut");
+					break;
+				}
+				if (!follow->closeHold)
+				{
+					follow->closeHold = true;
+					follow_single_slot_hold(follow);
+					continue;
+				}
+				*priorConfirm = Max(*priorConfirm, confirm);
+				return follow_single_slot_finish(follow, confirm);
+			}
+			if (bootstrapHeld)
+			{
+				log_error(
+					"Single-slot bootstrap has eligible work without an assignment");
+				break;
+			}
+		}
+
 		instr_time now;
 		INSTR_TIME_SET_CURRENT(now);
 		INSTR_TIME_SUBTRACT(now, follow->lastStore);
-		if (stored < watermark && INSTR_TIME_GET_DOUBLE(now) >= 1.0)
+		if (!bootstrapHeld && stored < watermark && INSTR_TIME_GET_DOUBLE(now) >= 1.0)
 		{
 			bool saved = false;
 			if (!follow_single_slot_healthy(follow) ||
@@ -3173,29 +3416,20 @@ follow_single_slot_run(SingleSlotFollow *follow)
 		}
 	}
 
-	return false;
+	return FOLLOW_ROUND_FAILED;
 }
 
 
-/* Before go, only a fresh clone may acknowledge its durably prefetched WAL. */
-bool
-follow_supervise_single_slot(CopyDataSpec *copySpecs, StreamSpecs *specs)
+static FollowRound
+follow_single_slot_round(CopyDataSpec *copySpecs, StreamSpecs *specs,
+						 bool first, uint64_t *priorConfirm)
 {
-	if (!stream_uses_raw_spool(specs) || specs->walWorkers < 2 ||
-		specs->walWorkers > MAX_WAL_WORKERS || specs->shared != NULL ||
-		specs->sourceDB == NULL || specs->connStrings == NULL ||
-		IS_EMPTY_STRING_BUFFER(specs->origin) || specs->prefetch.command == NULL)
-	{
-		log_error("Invalid single-slot follow setup");
-		return false;
-	}
-	(void) set_signal_handlers(false);
-
 	SingleSlotFollow follow = {
 		.specs = specs,
 		.count = specs->walWorkers,
 		.dispatcher = { .name = "dispatch" },
-		.coordinator = { .tcp_listen = { .fd = -1 } }
+		.coordinator = { .tcp_listen = { .fd = -1 } },
+		.endposInitialized = !first
 	};
 	follow.children[0] = &specs->prefetch;
 	follow.children[1] = &follow.dispatcher;
@@ -3215,7 +3449,7 @@ follow_supervise_single_slot(CopyDataSpec *copySpecs, StreamSpecs *specs)
 		if (len < 0 || (size_t) len >= sizeof(worker->origin))
 		{
 			log_error("Single-slot apply origin name is too long");
-			return false;
+			return FOLLOW_ROUND_FAILED;
 		}
 	}
 
@@ -3224,23 +3458,23 @@ follow_supervise_single_slot(CopyDataSpec *copySpecs, StreamSpecs *specs)
 		!follow_single_slot_close_catalogs(copySpecs, specs) ||
 		!catalog_create_semaphore(specs->sourceDB))
 	{
-		return false;
+		return FOLLOW_ROUND_FAILED;
 	}
 
 	FollowShared *shared = shared_create();
 	if (shared == NULL)
 	{
-		return false;
+		return FOLLOW_ROUND_FAILED;
 	}
 	specs->shared = shared;
 	bool fresh = !copySpecs->resume ||
 				 copySpecs->sourceSnapshot.exportedCreateSlotSnapshot;
-	bool freshPrefetch = fresh && !specs->sentinel.apply &&
+	bool freshPrefetch = first && fresh && !specs->sentinel.apply &&
 						 follow.checkpoint.lowWaterMark == InvalidXLogRecPtr;
 	bool preflightBeforeApply = !freshPrefetch && !specs->sentinel.apply &&
 								!IS_EMPTY_STRING_BUFFER(specs->coordHost) &&
 								specs->coordPort > 0;
-	bool success = false;
+	FollowRound result = FOLLOW_ROUND_FAILED;
 	if (!follow_single_slot_healthy(&follow) || !follow_single_slot_receive(&follow))
 	{
 		goto done;
@@ -3253,6 +3487,7 @@ follow_supervise_single_slot(CopyDataSpec *copySpecs, StreamSpecs *specs)
 		{
 			goto done;
 		}
+		shared_store(&shared->prefetchFeedback, 1);
 		shared_store(&shared->startReceive, 1);
 	}
 	if ((!preflightBeforeApply && !follow_single_slot_wait_apply(&follow)) ||
@@ -3293,20 +3528,27 @@ follow_supervise_single_slot(CopyDataSpec *copySpecs, StreamSpecs *specs)
 
 	FollowCheckpointStartup startup = follow_single_slot_start_checkpoint(&follow,
 																		  &stored);
-	if (startup == FOLLOW_CHECKPOINT_BOOTSTRAP_HELD)
-	{
-		log_error("Single-slot first checkpoint is held by endpos");
-	}
-	if (startup != FOLLOW_CHECKPOINT_READY || !follow_single_slot_healthy(&follow))
+	bool bootstrapHeld = startup == FOLLOW_CHECKPOINT_BOOTSTRAP_HELD;
+	if (startup == FOLLOW_CHECKPOINT_FAILED || !follow_single_slot_healthy(&follow) ||
+		(bootstrapHeld && !follow_single_slot_bootstrap(&follow)) ||
+		!follow_single_slot_refresh_endpos(&follow))
 	{
 		goto done;
 	}
 
-	shared_store(&shared->lowWaterMark, follow.checkpoint.lowWaterMark);
-	shared_store(&shared->go, 1);
+	if (bootstrapHeld)
+	{
+		follow.closeHold = true;
+		shared_store(&shared->prefetchFeedback, 0);
+	}
+	else
+	{
+		shared_store(&shared->lowWaterMark, follow.checkpoint.lowWaterMark);
+		shared_store(&shared->go, 1);
+	}
 	shared_store(&shared->startReceive, 1);
-	if (!freshPrefetch && !preflightBeforeApply && !follow_single_slot_start_coordinator(
-			&follow))
+	if (!freshPrefetch && !preflightBeforeApply &&
+		!follow_single_slot_start_coordinator(&follow))
 	{
 		goto done;
 	}
@@ -3320,16 +3562,16 @@ follow_supervise_single_slot(CopyDataSpec *copySpecs, StreamSpecs *specs)
 	}
 
 	if (!follow_single_slot_healthy(&follow) ||
-		!follow_single_slot_close_catalogs(copySpecs, specs) ||
-		!follow_single_slot_dispatch(&follow) ||
-		!catalog_open(specs->sourceDB) ||
+		(!bootstrapHeld &&
+		 (!follow_single_slot_close_catalogs(copySpecs, specs) ||
+		  !follow_single_slot_dispatch(&follow) || !catalog_open(specs->sourceDB))) ||
 		!follow_checkpoint_open(&follow.cursor, specs->paths.dir,
 								follow.checkpoint.lowWaterMark))
 	{
 		goto done;
 	}
 
-	success = follow_single_slot_run(&follow);
+	result = follow_single_slot_run(&follow, bootstrapHeld, priorConfirm);
 
 done:
 	follow_single_slot_stop(&follow);
@@ -3338,5 +3580,29 @@ done:
 	bool unmapped = shared_destroy(shared);
 	specs->shared = NULL;
 	bool closed = follow_single_slot_close_catalogs(copySpecs, specs);
-	return success && unmapped && closed;
+	return unmapped && closed ? result : FOLLOW_ROUND_FAILED;
+}
+
+
+/* Before go, only a fresh clone may acknowledge its durably prefetched WAL. */
+bool
+follow_supervise_single_slot(CopyDataSpec *copySpecs, StreamSpecs *specs)
+{
+	if (!stream_uses_raw_spool(specs) || specs->walWorkers < 2 ||
+		specs->walWorkers > MAX_WAL_WORKERS || specs->shared != NULL ||
+		specs->sourceDB == NULL || specs->connStrings == NULL ||
+		IS_EMPTY_STRING_BUFFER(specs->origin) || specs->prefetch.command == NULL)
+	{
+		log_error("Invalid single-slot follow setup");
+		return false;
+	}
+	(void) set_signal_handlers(false);
+
+	uint64_t priorConfirm = InvalidXLogRecPtr;
+	FollowRound result = follow_single_slot_round(copySpecs, specs, true, &priorConfirm);
+	while (result == FOLLOW_ROUND_RESTART && get_current_signal(0) == 0)
+	{
+		result = follow_single_slot_round(copySpecs, specs, false, &priorConfirm);
+	}
+	return result == FOLLOW_ROUND_DONE;
 }

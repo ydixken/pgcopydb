@@ -99,7 +99,7 @@ typedef struct SpoolIndexRecord
 	uint64_t changes;           /* INSERT, UPDATE, DELETE and TRUNCATE messages */
 	uint64_t beginOffset;       /* of the BEGIN frame in the segment */
 	uint64_t endOffset;         /* after the COMMIT frame */
-	uint64_t finalLSN;          /* from BEGIN, read only by the rule for resends */
+	uint64_t finalLSN;          /* COMMIT start from BEGIN */
 	uint64_t endLSN;            /* from COMMIT: c(T) */
 	uint64_t commitTime;        /* from COMMIT, a TimestampTz */
 	uint64_t relationLogEnd;    /* length of the relation log that the flush synced */

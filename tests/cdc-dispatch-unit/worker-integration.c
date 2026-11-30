@@ -319,6 +319,30 @@ main(int argc, char **argv)
 											&origin) &&
 		  origin == 2, "apply through the owned origin only");
 
+	shared_store(&shared->go, 0);
+	shared_store(&shared->stop, 0);
+	shared_store(&shared->holdGeneration, 2);
+	child = start_worker(&specs, 0, "dispatch_worker_0");
+	check(wait_for_value(&worker->holdGeneration, 2), "hold the worker before finish");
+	char owner[32];
+	sformat(owner, sizeof(owner), "pgcopydb[%d]%%", child);
+	const char *params[] = { owner };
+	SingleValueResultContext terminated = { .resultType = PGSQL_RESULT_BOOL };
+	check(pgsql_execute_with_params(&target,
+									"select count(*) = 1 and bool_and(pg_terminate_backend(pid, 5000)) "
+									"from pg_stat_activity where application_name like $1 "
+									"and query = 'select pg_replication_origin_progress($1, $2)'",
+									1, NULL, params, &terminated,
+									&parseSingleValueResult) &&
+		  terminated.parsedOk && terminated.boolVal,
+		  "terminate the owning target session");
+	shared_store(&shared->finishLSN, 8);
+	check(worker_exits(child, 2) && shared_load(&worker->finished) == 0,
+		  "lost owner cannot attest to a held finish");
+	shared_store(&shared->finishLSN, 0);
+	shared_store(&shared->holdGeneration, 0);
+	shared_store(&shared->go, 1);
+
 	char path[MAXPGPATH];
 	sformat(path, sizeof(path), "%s/0000000000000001.idx", specs.paths.dir);
 	check(unlink(path) == 0, "remove the first worker index above the watermark");

@@ -682,7 +682,8 @@ worker_next_action(const WorkerDecision *state)
 		return WORKER_STOP;
 	}
 	if (state->groupOpen &&
-		(state->holdGeneration != 0 || state->want > state->origin))
+		(state->holdGeneration != 0 || state->finishLSN != 0 ||
+		 state->want > state->origin))
 	{
 		return WORKER_FORCE_COMMIT;
 	}
@@ -694,6 +695,10 @@ worker_next_action(const WorkerDecision *state)
 		state->holdGeneration != state->acknowledgedHold)
 	{
 		return WORKER_ACK_HOLD;
+	}
+	if (state->finishLSN != 0)
+	{
+		return WORKER_FINISH;
 	}
 	if (!state->go || state->holdGeneration != 0)
 	{
@@ -1333,6 +1338,7 @@ typedef struct ApplyWorker
 	bool opened;
 	bool hasRecord;
 	bool groupBarrier;
+	bool finished;
 	int64_t lastSent;
 	double idleSeconds;
 	double waitSeconds;
@@ -1584,6 +1590,65 @@ worker_pause(ApplyWorker *worker, bool waiting)
 
 
 static bool
+worker_can_finish(const ApplyWorker *worker)
+{
+	return getppid() == worker->parent && !stream_apply_stopping() &&
+		   shared_load(&worker->specs->shared->stop) == 0;
+}
+
+
+static bool
+worker_finish(ApplyWorker *worker, uint64_t finishLSN)
+{
+	StreamApplyContext *context = worker->context;
+	PGSQL *applyPgConn = &context->applyPgConn;
+	if (!worker_can_finish(worker) || !pgsql_disable_pipeline_mode(applyPgConn))
+	{
+		return false;
+	}
+
+	if (context->previousLSN < finishLSN)
+	{
+		char timestamp[PG_MAX_TIMESTAMP] = { 0 };
+
+		/* An empty transaction needs an xid to persist origin progress. */
+		if (!pgsql_timestamptz_to_string(feGetCurrentTimestamp(),
+										 timestamp, sizeof(timestamp)) ||
+			!pgsql_begin(applyPgConn) ||
+			!pgsql_execute(applyPgConn, "SELECT txid_current()") ||
+			!worker_can_finish(worker) ||
+			!stream_apply_commit(context, finishLSN, timestamp))
+		{
+			log_error("Failed to move replication origin \"%s\" to %X/%X",
+					  context->origin, LSN_FORMAT_ARGS(finishLSN));
+			return false;
+		}
+	}
+
+	uint64_t durableLSN = InvalidXLogRecPtr;
+	uint64_t minimumLSN = Max(context->previousLSN, finishLSN);
+	if (!pgsql_replication_origin_progress(applyPgConn, context->origin, true,
+										   &durableLSN))
+	{
+		return false;
+	}
+	if (durableLSN < minimumLSN)
+	{
+		log_error("Replication origin \"%s\" is flushed at %X/%X, below %X/%X",
+				  context->origin, LSN_FORMAT_ARGS(durableLSN),
+				  LSN_FORMAT_ARGS(minimumLSN));
+		return false;
+	}
+	if (!worker_can_finish(worker) || !shared_publish(worker->progress, durableLSN))
+	{
+		return false;
+	}
+	worker->finished = true;
+	return true;
+}
+
+
+static bool
 worker_loop(ApplyWorker *worker)
 {
 	StreamApplyContext *context = worker->context;
@@ -1600,7 +1665,9 @@ worker_loop(ApplyWorker *worker)
 		}
 		bool stopping = stream_apply_stopping() || shared_load(&shared->stop) != 0;
 		bool go = shared_load(&shared->go) != 0;
-		if (!stopping && go && !loadedTarget)
+		bool running = !stopping && go && shared_load(&shared->holdGeneration) == 0 &&
+					   shared_load(&shared->finishLSN) == 0;
+		if (running && !loadedTarget)
 		{
 			/* Apply can wait for post-data while the origin is already acquired. */
 			if (!stream_apply_load_target_relkinds(context))
@@ -1609,7 +1676,7 @@ worker_loop(ApplyWorker *worker)
 			}
 			loadedTarget = true;
 		}
-		if (!stopping && go && shared_load(&shared->holdGeneration) == 0 &&
+		if (running && shared_load(&shared->holdGeneration) == 0 &&
 			!worker->hasRecord && !worker_next_record(worker))
 		{
 			return false;
@@ -1638,10 +1705,11 @@ worker_loop(ApplyWorker *worker)
 			.origin = context->previousLSN,
 			.want = shared_load(&worker->progress->want),
 			.lastSent = context->groupCursorLSN,
-			.cut = shared_load(&shared->cut)
+			.cut = shared_load(&shared->cut),
+			.finishLSN = shared_load(&shared->finishLSN)
 		};
 		if (!decision.stopping && decision.go && decision.holdGeneration == 0 &&
-			!decision.groupOpen &&
+			decision.finishLSN == 0 && !decision.groupOpen &&
 			feGetCurrentTimestamp() - worker->lastSent >= APPLY_SPOOL_IDLE_PING_MS *
 			1000LL)
 		{
@@ -1676,6 +1744,11 @@ worker_loop(ApplyWorker *worker)
 			{
 				shared_store(&worker->progress->holdGeneration, decision.holdGeneration);
 				break;
+			}
+
+			case WORKER_FINISH:
+			{
+				return worker_finish(worker, decision.finishLSN);
 			}
 
 			case WORKER_SKIP:
@@ -1755,6 +1828,14 @@ stream_apply_worker(StreamSpecs *specs, unsigned int index,
 			 PRIu64,
 			 index, context.groupsCommitted, worker.idleSeconds,
 			 worker.waitSeconds, worker.forcedCommits);
+	if (worker.finished)
+	{
+		if (!worker_can_finish(&worker))
+		{
+			return false;
+		}
+		shared_store(&worker.progress->finished, 1);
+	}
 	return success;
 }
 

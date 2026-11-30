@@ -15,7 +15,11 @@ for obj in *.o; do
     test "${obj}" = main.o || objs+=("${obj}")
 done
 
-names=(dispatch facts keys map assign log worker worker-integration w supervisor-integration)
+names=(dispatch facts keys map assign log worker worker-integration w terminal supervisor-integration)
+if ! grep -Fq '"Follow mode is now done, %u WAL workers reached endpos ' follow.c; then
+    echo 'FAIL: single-slot follow preserves the WAL worker done prefix'
+    exit 1
+fi
 "${cc[@]}" -Dmain=pgcopydb_main -Wno-missing-prototypes -c main.c -o /tmp/main.o
 for name in "${names[@]}"; do
     "${cc[@]}" -I. -c "${here}/${name}.c" -o "/tmp/${name}.o"

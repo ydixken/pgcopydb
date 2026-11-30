@@ -1969,6 +1969,29 @@ pgsql_enable_pipeline_mode(PGSQL *pgsql)
 }
 
 
+/* Keep the current session for a query that needs its result immediately. */
+bool
+pgsql_disable_pipeline_mode(PGSQL *pgsql)
+{
+	PGconn *conn = pgsql->connection;
+	if (conn == NULL || PQstatus(conn) != CONNECTION_OK)
+	{
+		log_error("Cannot leave pipeline mode without an open connection");
+		return false;
+	}
+
+#if defined(LIBPQ_HAS_PIPELINING) && LIBPQ_HAS_PIPELINING
+	if (PQexitPipelineMode(conn) != 1)
+	{
+		(void) pgcopy_log_error(pgsql, NULL, "Failed to exit pipeline mode");
+		return false;
+	}
+#endif
+
+	return true;
+}
+
+
 /*
  * pgsql_sync_pipeline drains the pipeline by sending a SYNC message and
  * reads results until we get a PGRES_PIPELINE_SYNC result.

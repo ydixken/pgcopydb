@@ -32,6 +32,127 @@ matches(const FollowCheckpoint *checkpoint, uint64_t w,
 }
 
 
+static void
+test_cut(void)
+{
+	const struct
+	{
+		const char *description;
+		uint64_t endpos;
+		uint64_t priorCut;
+		uint64_t generation;
+		FollowWorkerProgress progress[WORKERS];
+		FollowCutDecision decision;
+		uint64_t expected;
+	}
+	cases[] = {
+		{
+			"cut preserves a commit already applied above endpos", 25, 0, 2,
+			{
+				{ .progress = 50, .holdGeneration = 2 },
+				{ .progress = 30, .holdGeneration = 2 },
+				{ .progress = 10, .holdGeneration = 2 }
+			}, FOLLOW_CUT_PUBLISH, 50
+		},
+		{
+			"cut waits for every worker to acknowledge this hold", 70, 50, 2,
+			{
+				{ .progress = 50, .holdGeneration = 2 },
+				{ .progress = 30, .holdGeneration = 1 },
+				{ .progress = 10, .holdGeneration = 2 }
+			}, FOLLOW_CUT_WAIT, 0
+		},
+		{
+			"an acknowledgement for a different generation cannot fix a cut", 70, 50, 2,
+			{
+				{ .progress = 50, .holdGeneration = 2 },
+				{ .progress = 30, .holdGeneration = 3 },
+				{ .progress = 10, .holdGeneration = 2 }
+			}, FOLLOW_CUT_WAIT, 0
+		},
+		{
+			"cut waits for every worker origin", 70, 50, 2,
+			{
+				{ .progress = 50, .holdGeneration = 2 },
+				{ .progress = 30, .holdGeneration = 2 },
+				{ .holdGeneration = 2 }
+			}, FOLLOW_CUT_WAIT, 0
+		},
+		{
+			"raised endpos can raise the cut after the next hold", 70, 50, 3,
+			{
+				{ .progress = 50, .holdGeneration = 3 },
+				{ .progress = 30, .holdGeneration = 3 },
+				{ .progress = 10, .holdGeneration = 3 }
+			}, FOLLOW_CUT_PUBLISH, 70
+		},
+		{
+			"lowering an obsolete cut requires a fresh worker cohort", 25, 70, 4,
+			{
+				{ .progress = 50, .holdGeneration = 4 },
+				{ .progress = 30, .holdGeneration = 4 },
+				{ .progress = 10, .holdGeneration = 4 }
+			}, FOLLOW_CUT_RESTART, 0
+		},
+		{
+			"lowered endpos preserves the cut when a worker already committed it", 25, 70,
+			4,
+			{
+				{ .progress = 70, .holdGeneration = 4 },
+				{ .progress = 30, .holdGeneration = 4 },
+				{ .progress = 10, .holdGeneration = 4 }
+			}, FOLLOW_CUT_PUBLISH, 70
+		},
+		{
+			"unset endpos cannot fix a cut", 0, 0, 2,
+			{
+				{ .progress = 50, .holdGeneration = 2 },
+				{ .progress = 30, .holdGeneration = 2 },
+				{ .progress = 10, .holdGeneration = 2 }
+			}, FOLLOW_CUT_WAIT, 0
+		},
+		{
+			"an inactive hold cannot fix a cut", 25, 0, 0,
+			{
+				{ .progress = 50 }, { .progress = 30 }, { .progress = 10 }
+			},
+			FOLLOW_CUT_WAIT, 0
+		}
+	};
+	for (size_t i = 0; i < lengthof(cases); i++)
+	{
+		uint64_t cut = 91;
+		FollowCutDecision decision = follow_cut_decide(cases[i].endpos, cases[i].priorCut,
+													   cases[i].generation,
+													   cases[i].progress,
+													   WORKERS, &cut);
+		check(decision == cases[i].decision &&
+			  cut == (decision == FOLLOW_CUT_PUBLISH ? cases[i].expected : 91),
+			  cases[i].description);
+	}
+
+	check(follow_cut_confirm(70, 70, 64, 50, 0, NULL) == 64,
+		  "use the start of the COMMIT record containing the cut");
+	check(follow_cut_confirm(70, 70, 70, 50, 0, NULL) == 70,
+		  "use the cut when receive confirms the exact boundary");
+	SpoolIndexRecord next = { .seq = 4, .endLSN = 75, .finalLSN = 64 };
+	check(follow_cut_confirm(70, 70, 70, 50, 0, &next) == 64,
+		  "prefetched commit above the cut protects its start from confirmation");
+	check(follow_cut_confirm(70, 70, 64, 70, 0, NULL) == 70,
+		  "confirm never falls below the completed prefix");
+	check(follow_cut_confirm(70, 40, 35, 70, 0, NULL) == 70,
+		  "use a fully applied transaction boundary above receive done");
+	check(follow_cut_confirm(70, 40, 35, 50, 0, NULL) == 0,
+		  "receive completion below a retained cut needs more WAL coverage");
+	check(follow_cut_confirm(70, 40, 35, 50, 70, NULL) == 70 &&
+		  follow_cut_confirm(70, 40, 35, 50, 69, NULL) == 0,
+		  "only an exact prior finish confirms a retained cut in a WAL gap");
+	check(follow_cut_confirm(70, 70, 0, 50, 0, NULL) == 0 &&
+		  follow_cut_confirm(70, 70, 71, 50, 0, NULL) == 0,
+		  "a receive confirm must exist at or below the cut");
+}
+
+
 /* Worker 1 owns the last assignment in the first segment. */
 static void
 write_segments(const char *dirname)
@@ -243,6 +364,7 @@ int
 main(void)
 {
 	char dirname[] = "/tmp/checkpoint-XXXXXX";
+	test_cut();
 	check(mkdtemp(dirname) != NULL, "create checkpoint fixture directory");
 	test_legacy(dirname);
 	test_torn_start(dirname);
@@ -253,6 +375,7 @@ main(void)
 	FollowCheckpoint disk = { 0 };
 	FollowCheckpointCursor cursor = { 0 };
 	bool stored = false;
+	bool covered = false;
 	sformat(catalog.dbfile, sizeof(catalog.dbfile), "%s/source.db", dirname);
 	check(catalog_init(&catalog) && sentinel_setup(&catalog, 10, 0, false),
 		  "initialize checkpoint catalog");
@@ -285,11 +408,28 @@ main(void)
 		  follow_checkpoint_walk(&cursor, &checkpoint, progress, WORKERS, 0) &&
 		  matches(&checkpoint, 10, 10, 10, 10),
 		  "an empty spool can wait for its first published assignment");
+	check(follow_checkpoint_cover_cut(&cursor, 10, 0, &covered) && covered,
+		  "the common origin covers an empty bootstrap cut");
 	write_segments(dirname);
+	char firstSidecar[MAXPGPATH];
+	char *firstAssignments = NULL;
+	long assignmentBytes = 0;
+	sformat(firstSidecar, sizeof(firstSidecar), "%s/0000000000000001.asg", dirname);
+	check(read_file(firstSidecar, &firstAssignments, &assignmentBytes) &&
+		  assignmentBytes == 2 * (SPOOL_ASSIGNMENT_HEADER_SIZE + 4) &&
+		  truncate(firstSidecar, assignmentBytes / 2) == 0,
+		  "leave the second durable index record unassigned");
 	progress[0].progress = 20;
 	check(follow_checkpoint_walk(&cursor, &checkpoint, progress, WORKERS, 1) &&
 		  matches(&checkpoint, 20, 20, 10, 10),
 		  "an idle worker does not hold the applied prefix");
+	check(follow_checkpoint_cover_cut(&cursor, 30, 6, &covered) && !covered,
+		  "finish waits for an eligible index record without a published assignment");
+	check(follow_checkpoint_cover_cut(&cursor, 29, 6, &covered) && covered,
+		  "finish can ignore an unassigned index record strictly above the cut");
+	check(write_file(firstAssignments, assignmentBytes, firstSidecar),
+		  "make the second assignment available after cut coverage checks");
+	free(firstAssignments);
 	progress[0].progress = 60;
 	check(follow_checkpoint_walk(&cursor, &checkpoint, progress, WORKERS, 3) &&
 		  matches(&checkpoint, 20, 20, 10, 10),
@@ -297,6 +437,8 @@ main(void)
 	check(follow_checkpoint_walk(&cursor, &checkpoint, progress, WORKERS, 3) &&
 		  matches(&checkpoint, 20, 20, 10, 10),
 		  "polling an unfilled hole leaves the prefix in place");
+	check(follow_checkpoint_cover_cut(&cursor, 30, 6, &covered) && !covered,
+		  "finish waits for the worker that owns an eligible assignment");
 	progress[1].progress = 70;
 	check(follow_checkpoint_walk(&cursor, &checkpoint, progress, WORKERS, 3) &&
 		  matches(&checkpoint, 40, 40, 30, 10),
@@ -312,6 +454,8 @@ main(void)
 	check(follow_checkpoint_walk(&cursor, &checkpoint, progress, WORKERS, 5) &&
 		  matches(&checkpoint, 60, 60, 30, 10),
 		  "an idle origin permits W to advance and keeps its baseline");
+	check(follow_checkpoint_cover_cut(&cursor, 60, 6, &covered) && covered,
+		  "finish permits a committed record exactly at the cut");
 	follow_checkpoint_close(&cursor);
 
 	/* A deferred foreign key makes COMMIT fail with the transaction still open. */
@@ -425,6 +569,18 @@ main(void)
 																	   10),
 		  "origins at their own required positions can resume after pruning");
 	test_failed_walk(dirname);
+	progress[1].progress = 70;
+	FollowCheckpoint finished = disk;
+	check(follow_checkpoint_open(&cursor, dirname, finished.lowWaterMark) &&
+		  !follow_checkpoint_cover_cut(&cursor, 60, 3, &covered),
+		  "finish refuses a retained segment ahead of the durable index bound");
+	follow_checkpoint_close(&cursor);
+	check(follow_checkpoint_open(&cursor, dirname, finished.lowWaterMark) &&
+		  follow_checkpoint_walk(&cursor, &finished, progress, WORKERS, 6) &&
+		  matches(&finished, 70, 60, 70, 10) &&
+		  !follow_checkpoint_cover_cut(&cursor, 80, 7, &covered),
+		  "finish refuses a missing durable index record before writing the marker");
+	follow_checkpoint_close(&cursor);
 	sformat(path, sizeof(path), "%s/0000000000000005.idx", dirname);
 	check(unlink(path) == 0 && !dispatch_checkpoint_bound(dirname, disk.lowWaterMark,
 														  WORKERS, &bound),

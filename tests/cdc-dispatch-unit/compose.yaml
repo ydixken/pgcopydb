@@ -1,6 +1,7 @@
 services:
   target:
     image: postgres:${PGVERSION:-16}
+    command: ["postgres", "-c", "wal_level=logical"]
     env_file:
       - ../postgres.env
     healthcheck:

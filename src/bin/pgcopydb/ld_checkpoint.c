@@ -110,7 +110,7 @@ follow_checkpoint_open(FollowCheckpointCursor *cursor, const char *dirname,
 
 
 static bool
-follow_checkpoint_read(FollowCheckpointCursor *cursor, unsigned int workerCount)
+follow_checkpoint_index(FollowCheckpointCursor *cursor)
 {
 	SpoolReader *reader = &cursor->reader;
 	uint64_t expected = reader->nextSeq;
@@ -127,13 +127,16 @@ follow_checkpoint_read(FollowCheckpointCursor *cursor, unsigned int workerCount)
 		return false;
 	}
 	cursor->scannedLSN = reader->record.endLSN;
+	return true;
+}
 
-	/* The persisted proof already covers these records, even after cleanup. */
-	if (cursor->scannedLSN <= cursor->watermark)
-	{
-		return true;
-	}
 
+static bool
+follow_checkpoint_assign(FollowCheckpointCursor *cursor, unsigned int workerCount)
+{
+	SpoolReader *reader = &cursor->reader;
+	uint64_t expected = reader->record.seq;
+	bool found = false;
 	if (cursor->assignmentSegment != reader->segment)
 	{
 		dispatch_log_close(&cursor->assignments);
@@ -177,21 +180,30 @@ follow_checkpoint_walk(FollowCheckpointCursor *cursor, FollowCheckpoint *checkpo
 	}
 
 	FollowCheckpoint candidate = *checkpoint;
-	while (cursor->pending || cursor->reader.nextSeq <= assignedSeq)
+	while (cursor->scannedLSN > cursor->watermark ||
+		   cursor->reader.nextSeq <= assignedSeq)
 	{
-		if (!cursor->pending && !follow_checkpoint_read(cursor, workerCount))
+		if (cursor->scannedLSN <= cursor->watermark && !follow_checkpoint_index(cursor))
 		{
 			follow_checkpoint_close(cursor);
 			return false;
 		}
-		if (!cursor->pending)
+		if (cursor->scannedLSN <= cursor->watermark)
 		{
 			continue;
 		}
+		if (cursor->reader.record.seq > assignedSeq)
+		{
+			break;
+		}
+		if (!cursor->pending && !follow_checkpoint_assign(cursor, workerCount))
+		{
+			follow_checkpoint_close(cursor);
+			return false;
+		}
 
 		const SpoolAssignmentRecord *assignment = &cursor->assignment;
-		if (assignment->seq > assignedSeq ||
-			assignment->endLSN > progress[assignment->worker].progress)
+		if (assignment->endLSN > progress[assignment->worker].progress)
 		{
 			break;
 		}
@@ -201,6 +213,40 @@ follow_checkpoint_walk(FollowCheckpointCursor *cursor, FollowCheckpoint *checkpo
 	}
 	candidate.lowWaterMark = cursor->watermark;
 	*checkpoint = candidate;
+	return true;
+}
+
+
+bool
+follow_checkpoint_cover_cut(FollowCheckpointCursor *cursor, uint64_t cut,
+							uint64_t durableSeq, bool *covered)
+{
+	*covered = false;
+	if (!cursor->opened || cut == 0 || cut < cursor->watermark)
+	{
+		follow_checkpoint_close(cursor);
+		return false;
+	}
+	if (cursor->reader.nextSeq == 0 || cursor->reader.nextSeq - 1 > durableSeq)
+	{
+		log_error("Checkpoint index prefix exceeds durable transaction %" PRIu64,
+				  durableSeq);
+		follow_checkpoint_close(cursor);
+		return false;
+	}
+
+	/* Look past the assignment bound without losing the next record for the walk. */
+	while (cursor->scannedLSN <= cursor->watermark &&
+		   cursor->reader.nextSeq <= durableSeq)
+	{
+		if (!follow_checkpoint_index(cursor))
+		{
+			follow_checkpoint_close(cursor);
+			return false;
+		}
+	}
+
+	*covered = cursor->scannedLSN <= cursor->watermark || cursor->scannedLSN > cut;
 	return true;
 }
 
@@ -216,4 +262,66 @@ follow_checkpoint_close(FollowCheckpointCursor *cursor)
 			0
 		};
 	}
+}
+
+
+FollowCutDecision
+follow_cut_decide(uint64_t endpos, uint64_t priorCut, uint64_t generation,
+				  const FollowWorkerProgress *progress, unsigned int workerCount,
+				  uint64_t *cut)
+{
+	if (endpos == 0 || generation == 0 || workerCount < 2 ||
+		workerCount > MAX_WAL_WORKERS)
+	{
+		return FOLLOW_CUT_WAIT;
+	}
+
+	uint64_t candidate = endpos;
+	for (unsigned int k = 0; k < workerCount; k++)
+	{
+		if (progress[k].holdGeneration != generation || progress[k].progress == 0)
+		{
+			return FOLLOW_CUT_WAIT;
+		}
+		candidate = Max(candidate, progress[k].progress);
+	}
+
+	/* The previous cut may be ahead of the WAL that receive has reached. */
+	if (candidate < priorCut)
+	{
+		return FOLLOW_CUT_RESTART;
+	}
+
+	*cut = candidate;
+	return FOLLOW_CUT_PUBLISH;
+}
+
+
+uint64_t
+follow_cut_confirm(uint64_t cut, uint64_t doneLSN, uint64_t receiveConfirm,
+				   uint64_t watermark, uint64_t priorConfirm,
+				   const SpoolIndexRecord *next)
+{
+	/* An earlier stop needs the committed prefix or an already certified cut. */
+	if (doneLSN == 0 || doneLSN > cut || receiveConfirm == 0 ||
+		receiveConfirm > doneLSN || watermark > cut ||
+		(doneLSN < cut && watermark < cut && priorConfirm != cut))
+	{
+		return 0;
+	}
+
+	uint64_t confirm = doneLSN == cut ? receiveConfirm : cut;
+	if (next != NULL)
+	{
+		if (next->endLSN <= cut || next->finalLSN == 0 ||
+			next->finalLSN < watermark || next->finalLSN >= next->endLSN)
+		{
+			return 0;
+		}
+
+		/* Receive may have prefetched the COMMIT that straddles the cut. */
+		confirm = Min(confirm, next->finalLSN);
+	}
+
+	return Max(confirm, watermark);
 }

@@ -21,6 +21,13 @@ typedef struct FollowCheckpointCursor
 	bool pending;
 } FollowCheckpointCursor;
 
+typedef enum
+{
+	FOLLOW_CUT_WAIT,
+	FOLLOW_CUT_PUBLISH,
+	FOLLOW_CUT_RESTART
+} FollowCutDecision;
+
 bool follow_checkpoint_valid(const FollowCheckpoint *checkpoint, unsigned int
 							 workerCount);
 bool follow_checkpoint_start(FollowCheckpoint *checkpoint,
@@ -34,6 +41,18 @@ bool follow_checkpoint_walk(FollowCheckpointCursor *cursor, FollowCheckpoint *ch
 							const FollowWorkerProgress *progress, unsigned int
 							workerCount,
 							uint64_t assignedSeq);
+
+/* Use the receiver's final sequence after walking the published assignments. */
+bool follow_checkpoint_cover_cut(FollowCheckpointCursor *cursor, uint64_t cut,
+								 uint64_t durableSeq, bool *covered);
 void follow_checkpoint_close(FollowCheckpointCursor *cursor);
+
+FollowCutDecision follow_cut_decide(uint64_t endpos, uint64_t priorCut, uint64_t
+									generation,
+									const FollowWorkerProgress *progress,
+									unsigned int workerCount, uint64_t *cut);
+uint64_t follow_cut_confirm(uint64_t cut, uint64_t doneLSN, uint64_t receiveConfirm,
+							uint64_t watermark, uint64_t priorConfirm,
+							const SpoolIndexRecord *next);
 
 #endif

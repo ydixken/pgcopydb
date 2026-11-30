@@ -14,7 +14,8 @@ typedef enum WorkerAction
 	WORKER_IDLE,
 	WORKER_SKIP,
 	WORKER_WAIT,
-	WORKER_SEND
+	WORKER_SEND,
+	WORKER_FINISH
 } WorkerAction;
 
 typedef struct WorkerDecision
@@ -36,6 +37,7 @@ typedef struct WorkerDecision
 	uint64_t want;
 	uint64_t lastSent;
 	uint64_t cut;
+	uint64_t finishLSN;
 } WorkerDecision;
 
 WorkerAction worker_next_action(const WorkerDecision *state);

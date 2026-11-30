@@ -1,0 +1,12 @@
+# check: cut preserves a commit already applied above endpos
+--- a/src/bin/pgcopydb/ld_checkpoint.c
++++ b/src/bin/pgcopydb/ld_checkpoint.c
+@@ -292,7 +292,7 @@
+ 		return FOLLOW_CUT_RESTART;
+ 	}
+ 
+-	*cut = candidate;
++	*cut = endpos;
+ 	return FOLLOW_CUT_PUBLISH;
+ }
+ 

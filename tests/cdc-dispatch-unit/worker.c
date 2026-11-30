@@ -88,6 +88,31 @@ main(void)
 			WORKER_IDLE
 		},
 		{
+			"a finish commits an open group before moving the origin",
+			{ .go = true, .groupOpen = true, .finishLSN = 250 },
+			WORKER_FORCE_COMMIT
+		},
+		{
+			"a finish still acknowledges the current hold",
+			{ .holdGeneration = 2, .acknowledgedHold = 1, .finishLSN = 250 },
+			WORKER_ACK_HOLD
+		},
+		{
+			"an acknowledged hold without go can finish an empty cut",
+			{ .holdGeneration = 2, .acknowledgedHold = 2, .finishLSN = 250 },
+			WORKER_FINISH
+		},
+		{
+			"a finish takes priority over sending an eligible record",
+			{ .go = true, .hasRecord = true, .endLSN = 200, .finishLSN = 250 },
+			WORKER_FINISH
+		},
+		{
+			"a stop never finishes",
+			{ .stopping = true, .go = true, .finishLSN = 250 },
+			WORKER_STOP
+		},
+		{
 			"clearing a hold allows sends again",
 			{ .go = true, .hasRecord = true, .endLSN = 300, .acknowledgedHold = 2 },
 			WORKER_SEND

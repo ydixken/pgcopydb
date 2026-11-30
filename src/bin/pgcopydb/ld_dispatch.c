@@ -1356,7 +1356,8 @@ dispatch_loop(DispatchState *state, const DispatchRecovery *recovery)
 		}
 		SpoolIndexRecord *txn = &state->reader.record;
 		uint64_t cut = shared_load(&options->shared->cut);
-		if (!available || (cut > 0 && txn->endLSN > cut))
+		if (!available || shared_load(&options->shared->holdGeneration) != 0 ||
+			(cut > 0 && txn->endLSN > cut))
 		{
 			if (!dispatch_pause(state, available ? DISPATCH_CUT : DISPATCH_EMPTY))
 			{
@@ -1396,7 +1397,8 @@ dispatch_loop(DispatchState *state, const DispatchRecovery *recovery)
 			dispatch_map_clear(&state->map);
 		}
 		while (!dispatch_stopping(state) &&
-			   (cut = shared_load(&options->shared->cut)) > 0 && txn->endLSN > cut)
+			   (shared_load(&options->shared->holdGeneration) != 0 ||
+				((cut = shared_load(&options->shared->cut)) > 0 && txn->endLSN > cut)))
 		{
 			if (!dispatch_pause(state, DISPATCH_CUT))
 			{

@@ -13,6 +13,7 @@ typedef struct FollowWorkerProgress
 	uint64_t want;
 	uint64_t sendingSeq;
 	uint64_t holdGeneration;
+	uint64_t finished;
 } FollowWorkerProgress;
 
 /* Inherited across fork. Use the atomic accessors for every shared field. */
@@ -25,7 +26,9 @@ typedef struct FollowShared
 	uint64_t assignedSeq;
 	uint64_t lowWaterMark;
 	uint64_t startReceive;
+	uint64_t prefetchFeedback;
 	uint64_t receiveReady;
+	uint64_t receiveSuperseded;
 	uint64_t go;
 	uint64_t endpos;
 	uint64_t holdGeneration;

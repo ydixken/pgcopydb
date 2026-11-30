@@ -15,6 +15,7 @@
 #include "parsing_utils.h"
 #include "port/pg_bswap.h"
 #include "schema.h"
+#include "signals.h"
 #include "string_utils.h"
 
 
@@ -666,9 +667,91 @@ checkpoint_write(DatabaseCatalog *catalog, unsigned int workerCount,
 }
 
 
-bool
-sentinel_store_checkpoint(DatabaseCatalog *catalog, unsigned int workerCount,
-						  const FollowCheckpoint *checkpoint, bool *stored)
+static bool
+checkpoint_mark_done(DatabaseCatalog *catalog, uint64_t watermark, uint64_t endpos)
+{
+	const char *sql =
+		"insert into pipeline_state(process_name, pid, run_state, run_start_lsn, "
+		"run_end_lsn, started_at, ended_at, last_txn_complete, last_txn_processed) "
+		"values('apply', ?1, 'done', ?2, ?3, strftime('%s','now'), "
+		"strftime('%s','now'), 0, 0) "
+		"on conflict(process_name) do update set run_state = excluded.run_state, "
+		"run_end_lsn = excluded.run_end_lsn, ended_at = excluded.ended_at";
+	SQLiteQuery query = { 0 };
+	if (!catalog_sql_prepare(catalog->db, sql, &query))
+	{
+		return false;
+	}
+
+	char startLSN[PG_LSN_MAXLENGTH];
+	char endLSN[PG_LSN_MAXLENGTH];
+	sformat(startLSN, sizeof(startLSN), "%X/%X", LSN_FORMAT_ARGS(watermark));
+	sformat(endLSN, sizeof(endLSN), "%X/%X", LSN_FORMAT_ARGS(endpos));
+	BindParam params[] = {
+		{ BIND_PARAMETER_TYPE_INT64, "pid", getpid(), NULL },
+		{ BIND_PARAMETER_TYPE_TEXT, "run_start_lsn", 0, startLSN },
+		{ BIND_PARAMETER_TYPE_TEXT, "run_end_lsn", 0, endLSN }
+	};
+	if (!catalog_sql_bind(&query, params, 3) || !catalog_sql_execute_once(&query))
+	{
+		return false;
+	}
+	if (sqlite3_changes(catalog->db) != 1)
+	{
+		log_error("Failed to record the parallel apply completion in \"%s\"",
+				  catalog->dbfile);
+		return false;
+	}
+	return true;
+}
+
+
+static bool
+checkpoint_complete(DatabaseCatalog *catalog, bool ok, bool terminal)
+{
+	sigset_t previous;
+	bool masked = false;
+	if (ok && terminal)
+	{
+		sigset_t stops, pending;
+		sigemptyset(&stops);
+		sigaddset(&stops, SIGINT);
+		sigaddset(&stops, SIGTERM);
+		sigaddset(&stops, SIGQUIT);
+		masked = sigprocmask(SIG_BLOCK, &stops, &previous) == 0;
+		if (!masked || sigpending(&pending) != 0)
+		{
+			log_error("Failed to check stop signals before checkpoint commit: %m");
+			ok = false;
+		}
+		else
+		{
+			/* The pending snapshot orders a stop against the decision to commit. */
+			ok = get_current_signal(0) == 0 &&
+				 sigismember(&pending, SIGINT) == 0 &&
+				 sigismember(&pending, SIGTERM) == 0 &&
+				 sigismember(&pending, SIGQUIT) == 0;
+		}
+	}
+
+	ok = ok && catalog_commit(catalog);
+	if (!ok && !sqlite3_get_autocommit(catalog->db))
+	{
+		(void) catalog_rollback(catalog);
+	}
+	if (masked && sigprocmask(SIG_SETMASK, &previous, NULL) != 0)
+	{
+		log_error("Failed to restore the signal mask after checkpoint commit: %m");
+		return false;
+	}
+	return ok;
+}
+
+
+static bool
+checkpoint_store(DatabaseCatalog *catalog, unsigned int workerCount,
+				 const FollowCheckpoint *checkpoint, uint64_t expectedEndpos,
+				 bool *stored)
 {
 	*stored = false;
 	if (catalog->db == NULL || !follow_checkpoint_valid(checkpoint, workerCount) ||
@@ -686,8 +769,12 @@ sentinel_store_checkpoint(DatabaseCatalog *catalog, unsigned int workerCount,
 	FollowCheckpoint previous = { 0 };
 	uint64_t endpos = InvalidXLogRecPtr;
 	bool ok = checkpoint_read(catalog, workerCount, &previous, &endpos);
+	bool terminal = expectedEndpos != InvalidXLogRecPtr;
+
+	/* BEGIN IMMEDIATE keeps endpos stable through both writes and the commit. */
+	bool endposChanged = terminal && endpos != expectedEndpos;
 	bool same = previous.lowWaterMark == checkpoint->lowWaterMark;
-	for (unsigned int k = 0; ok && k < workerCount; k++)
+	for (unsigned int k = 0; ok && !endposChanged && k < workerCount; k++)
 	{
 		if (previous.lowWaterMark == InvalidXLogRecPtr &&
 			checkpoint->required[k] != checkpoint->lowWaterMark)
@@ -704,19 +791,38 @@ sentinel_store_checkpoint(DatabaseCatalog *catalog, unsigned int workerCount,
 		}
 	}
 
-	bool hold = endpos != InvalidXLogRecPtr && endpos <= checkpoint->lowWaterMark;
-	if (ok && !same && !hold)
+	bool held = !terminal && !same && endpos != InvalidXLogRecPtr &&
+				endpos <= checkpoint->lowWaterMark;
+	bool ready = !endposChanged && !held;
+	if (ok && ready)
 	{
-		ok = checkpoint_write(catalog, workerCount, checkpoint);
+		ok = (same || checkpoint_write(catalog, workerCount, checkpoint)) &&
+			 (!terminal || checkpoint_mark_done(catalog, checkpoint->lowWaterMark,
+												endpos));
 	}
-	ok = ok && catalog_commit(catalog);
-	if (!ok && !sqlite3_get_autocommit(catalog->db))
-	{
-		(void) catalog_rollback(catalog);
-	}
+	ok = checkpoint_complete(catalog, ok, terminal);
 	bool unlocked = semaphore_unlock(&(catalog->sema));
-	*stored = ok && (same || !hold);
+	*stored = ok && ready;
 	return unlocked && ok;
+}
+
+
+bool
+sentinel_store_checkpoint(DatabaseCatalog *catalog, unsigned int workerCount,
+						  const FollowCheckpoint *checkpoint, bool *stored)
+{
+	return checkpoint_store(catalog, workerCount, checkpoint, InvalidXLogRecPtr, stored);
+}
+
+
+bool
+sentinel_finish_checkpoint(DatabaseCatalog *catalog, unsigned int workerCount,
+						   const FollowCheckpoint *checkpoint, uint64_t expectedEndpos,
+						   bool *finished)
+{
+	*finished = false;
+	return expectedEndpos != InvalidXLogRecPtr &&
+		   checkpoint_store(catalog, workerCount, checkpoint, expectedEndpos, finished);
 }
 
 

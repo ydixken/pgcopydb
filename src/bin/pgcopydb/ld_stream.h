@@ -1053,6 +1053,11 @@ bool sentinel_get_checkpoint(DatabaseCatalog *catalog, unsigned int workerCount,
 bool sentinel_store_checkpoint(DatabaseCatalog *catalog, unsigned int workerCount,
 							   const FollowCheckpoint *checkpoint, bool *stored);
 
+/* An endpos change returns success with finished set to false. */
+bool sentinel_finish_checkpoint(DatabaseCatalog *catalog, unsigned int workerCount,
+								const FollowCheckpoint *checkpoint,
+								uint64_t expectedEndpos, bool *finished);
+
 bool followDB(CopyDataSpec *copySpecs, StreamSpecs *streamSpecs);
 
 bool follow_reached_endpos(StreamSpecs *streamSpecs, bool *done);

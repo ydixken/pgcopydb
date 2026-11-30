@@ -1852,6 +1852,8 @@ streamKeepalive(LogicalStreamContext *context)
 bool
 streamClose(LogicalStreamContext *context)
 {
+	StreamContext *privateContext = context->private;
+	uint64_t previousEndpos = privateContext->endpos;
 	if (!streamFlush(context))
 	{
 		/* errors have already been logged */
@@ -1864,6 +1866,16 @@ streamClose(LogicalStreamContext *context)
 	{
 		/* errors have already been logged */
 		return false;
+	}
+
+	/* A final flush can discover an endpos beyond the unwritten stop record. */
+	StreamSpecs *specs = privateContext->specs;
+	if (specs != NULL && specs->shared != NULL &&
+		previousEndpos != privateContext->endpos &&
+		privateContext->doneLSN == InvalidXLogRecPtr &&
+		get_current_signal(0) == 0)
+	{
+		shared_store(&specs->shared->receiveSuperseded, 1);
 	}
 
 	return true;
@@ -1969,7 +1981,14 @@ stream_sync_sentinel(LogicalStreamContext *context)
 	}
 
 	context->tracking->applied_lsn = privateContext->feedbackLSN;
-	if (privateContext->feedbackLSN != InvalidXLogRecPtr)
+	if (specs != NULL && specs->shared != NULL &&
+		!shared_load(&specs->shared->go) &&
+		!shared_load(&specs->shared->prefetchFeedback))
+	{
+		/* A held first checkpoint cannot authorize new slot feedback. */
+		context->tracking->flushed_lsn = specs->confirmedFlushLSN;
+	}
+	else if (privateContext->feedbackLSN != InvalidXLogRecPtr)
 	{
 		context->tracking->flushed_lsn = privateContext->feedbackLSN;
 	}

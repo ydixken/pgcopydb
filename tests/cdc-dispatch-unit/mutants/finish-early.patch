@@ -1,0 +1,13 @@
+# check: finish waits for an eligible index record without a published assignment
+--- a/src/bin/pgcopydb/ld_checkpoint.c
++++ b/src/bin/pgcopydb/ld_checkpoint.c
+@@ -246,7 +246,8 @@
+ 		}
+ 	}
+ 
+-	*covered = cursor->scannedLSN <= cursor->watermark || cursor->scannedLSN > cut;
++	*covered = cursor->scannedLSN <= cursor->watermark || cursor->scannedLSN > cut ||
++			   !cursor->pending;
+ 	return true;
+ }
+ 

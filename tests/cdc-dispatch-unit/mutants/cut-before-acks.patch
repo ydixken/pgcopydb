@@ -1,0 +1,12 @@
+# check: cut waits for every worker to acknowledge this hold
+--- a/src/bin/pgcopydb/ld_checkpoint.c
++++ b/src/bin/pgcopydb/ld_checkpoint.c
+@@ -279,7 +279,7 @@
+ 	uint64_t candidate = endpos;
+ 	for (unsigned int k = 0; k < workerCount; k++)
+ 	{
+-		if (progress[k].holdGeneration != generation || progress[k].progress == 0)
++		if (progress[k].progress == 0)
+ 		{
+ 			return FOLLOW_CUT_WAIT;
+ 		}
