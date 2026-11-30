@@ -1,14 +1,13 @@
 # Copyright (c) 2021 The PostgreSQL Global Development Group.
 # Licensed under the PostgreSQL License.
 
-test: down build
-	@status=0; docker compose run --rm --remove-orphans test || status=$$?; \
-	docker compose down -v --remove-orphans || exit 1; exit $$status
+PGVERSION ?= 16
+export DIFF_ORIGIN_SETTING := $(if $(filter 18,$(PGVERSION)),-c max_active_replication_origins=40)
 
-down:
-	docker compose down -v --remove-orphans
+test:
+	bash ../run-mutants.sh
+	@if test "$${CDC_DIFFERENTIAL_FULL:-0}" = 1 && test -z "$${SOURCE_PGVERSION:-}"; then \
+		SOURCE_PGVERSION=14 bash ../run-mutants.sh; \
+	fi
 
-build:
-	docker compose build --quiet
-
-.PHONY: test down build
+.PHONY: test

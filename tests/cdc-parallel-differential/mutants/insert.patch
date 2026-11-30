@@ -1,0 +1,15 @@
+# case: dependencies
+# check: seed 41 d_claim: claim preceded the release
+--- a/src/bin/pgcopydb/ld_keys.c
++++ b/src/bin/pgcopydb/ld_keys.c
+@@ -192,6 +192,10 @@
+ 		return;
+ 	}
+ 
++	if (state->class == FACT_SERIAL && action == 'I')
++	{
++		return;
++	}
+ 	bool writer = state->class == FACT_SERIAL || action != 'I';
+ 
+ 	if (state->tableTxn != extractor->transaction)

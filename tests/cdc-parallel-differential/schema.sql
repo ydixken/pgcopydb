@@ -64,3 +64,11 @@ create table d_oplog (cls text not null, at timestamptz not null default clock_t
 create sequence d_ts_seq;
 create sequence d_sec_seq start 1000;
 create sequence d_toast_seq;
+
+-- Coexisting scales are interchangeable for FULL row lookup. A removed singleton has no such ambiguity.
+create table d_scale_pair (v numeric, tag text);
+alter table d_scale_pair replica identity full;
+insert into d_scale_pair values (10.0, 'same'), (10.00, 'same');
+create table d_scale_exact (v numeric);
+alter table d_scale_exact replica identity full;
+insert into d_scale_exact values (10.0);

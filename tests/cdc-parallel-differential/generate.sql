@@ -6,7 +6,7 @@
 
 \set ON_ERROR_STOP on
 
-select setseed(:client::float8 / 100.0);
+select setseed(mod(:seed::int * 997 + :client::int * 37, 100003)::float8 / 100003);
 
 select format('begin; insert into d_oplog (cls) values (%L); %s commit;', cls, body)
   from (

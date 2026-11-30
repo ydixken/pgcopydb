@@ -1,0 +1,15 @@
+# case: progress
+# check: seed 41 d_gate: progress published before the target commit
+--- a/src/bin/pgcopydb/ld_apply.c
++++ b/src/bin/pgcopydb/ld_apply.c
+@@ -1549,6 +1549,10 @@
+ 	bool applied = stream_spool_statements(worker->specs, &worker->reader,
+ 										   &stream_apply_spool_stmt, &state);
+ 	if (!stream_apply_txn_end(&state, applied || state.degrade) || state.rolledBack)
++	{
++		return false;
++	}
++	if (!shared_publish(worker->progress, record->endLSN))
+ 	{
+ 		return false;
+ 	}

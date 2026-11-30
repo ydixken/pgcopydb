@@ -281,6 +281,8 @@ jobs:
             case "${{ matrix.TEST }}" in
               follow-pgoutput|cdc-truncate-multi|cdc-interleaved-commits)
                 echo "PGCOPYDB_WAL_WORKERS=1" >> $GITHUB_ENV ;;
+              cdc-parallel-differential)
+                echo "CDC_DIFFERENTIAL_FULL=1" >> "$GITHUB_ENV" ;;
             esac
 
       - name: Download pre-built Docker images

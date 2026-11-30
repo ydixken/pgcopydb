@@ -7,7 +7,8 @@
 
 select format('%I.%I', n.nspname, c.relname) || ' ' ||
   (xpath('/row/s/text()', query_to_xml(format(
-    'select count(*) || '':'' || coalesce(sum(hashtextextended(t::text, 0)), 0) as s from %I.%I t',
+    'select count(*) || '':'' || coalesce(sum(hashtextextended(%s, 0)), 0) as s from %I.%I t',
+    case when c.relname = 'd_scale_pair' then 'row(trim_scale(t.v), t.tag)::text' else 't::text' end,
     n.nspname, c.relname), false, true, '')))[1]::text
   from pg_class c join pg_namespace n on n.oid = c.relnamespace
   where c.relkind = 'r' and n.nspname = 'public'
