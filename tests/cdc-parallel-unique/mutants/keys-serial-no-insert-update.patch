@@ -1,0 +1,16 @@
+# case: claim-unique
+# check: missing claim table key allowed a constraint error
+--- a/src/bin/pgcopydb/ld_keys.c
++++ b/src/bin/pgcopydb/ld_keys.c
+@@ -158,6 +158,11 @@
+ 		return;
+ 	}
+ 
++	if (state->class == FACT_SERIAL && action != 'D')
++	{
++		return;
++	}
++
+ 	bool writer = state->class == FACT_SERIAL || action != 'I';
+ 
+ 	if (state->tableTxn != extractor->transaction)

@@ -1,0 +1,13 @@
+# case: identity-resume
+# check: resume classified new facts under the stale RELATION at W
+--- a/src/bin/pgcopydb/ld_facts.c
++++ b/src/bin/pgcopydb/ld_facts.c
+@@ -321,7 +321,7 @@
+ 	uint32_t oid = sqlite3_column_int64(stmt, 0);
+ 	const char *stored = (const char *) sqlite3_column_text(stmt, 1);
+ 	int class = sqlite3_column_int(stmt, 2);
+-	uint64_t offset = sqlite3_column_int64(stmt, 3);
++	uint64_t offset = 0;
+ 	SpoolRelationRecord record = { 0 };
+ 	if (!facts_relation_record(relations, oid, offset, &record))
+ 	{

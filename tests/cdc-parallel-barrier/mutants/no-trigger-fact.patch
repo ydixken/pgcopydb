@@ -1,0 +1,13 @@
+# case: trigger-total
+# check: trigger-total differs
+--- a/src/bin/pgcopydb/ld_facts.c
++++ b/src/bin/pgcopydb/ld_facts.c
+@@ -137,7 +137,7 @@
+ 	}
+ 
+ 	facts->relkind = *PQgetvalue(result, 0, 0);
+-	facts->replicaTrigger = fact_bool(result, 0, 1);
++	facts->replicaTrigger = false;
+ 	facts->replicaRule = fact_bool(result, 0, 2);
+ 
+ 	int flagged = 0;

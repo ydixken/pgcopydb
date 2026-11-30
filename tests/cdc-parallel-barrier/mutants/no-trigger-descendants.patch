@@ -1,0 +1,13 @@
+# case: partition-trigger-total
+# check: partition-trigger-total differs
+--- a/src/bin/pgcopydb/sql/list_target_apply_facts.sql
++++ b/src/bin/pgcopydb/sql/list_target_apply_facts.sql
+@@ -10,7 +10,7 @@
+       join pg_catalog.pg_inherits i on i.inhparent = f.oid
+ ), objects as (
+     select (select relkind from root) as kind,
+-           exists (select from family f join pg_catalog.pg_trigger t
++           exists (select from root f join pg_catalog.pg_trigger t
+                      on t.tgrelid = f.oid where t.tgenabled in ('R','A')) as trigger,
+            exists (select from family f join pg_catalog.pg_rewrite r
+                      on r.ev_class = f.oid where r.ev_type <> '1'

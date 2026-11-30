@@ -602,3 +602,5 @@ sh ./ci/banned.h.sh
 `make tests/cdc-wal-workers-resume` runs the `kills` and `setup` cases by default.
 Run `CASE=setup make tests/cdc-wal-workers-resume` to select only the setup cases.
 `make tests/cdc-follow-mode` and `make tests/cdc-layout-refusal` cover option handling and mode compatibility with the current binary.
+The parallel barrier and uniqueness suites run their real cases followed by each declared mutant in a fresh Compose project state.
+Set `CASE` to a real case or a patch basename to run it alone. Each mutant must exit 1 at the assertion declared in its patch.

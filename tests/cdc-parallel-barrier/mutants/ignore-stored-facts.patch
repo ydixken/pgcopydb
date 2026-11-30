@@ -1,0 +1,17 @@
+# case: trigger-drift
+# check: stored facts ignored changed the running total
+--- a/src/bin/pgcopydb/ld_facts.c
++++ b/src/bin/pgcopydb/ld_facts.c
+@@ -437,11 +437,7 @@
+ 	bool ok = true;
+ 	while ((rc = catalog_sql_step(&read.query)) == SQLITE_ROW)
+ 	{
+-		if (!compare_record(target, relations, read.query.ppStmt))
+-		{
+-			ok = false;
+-			break;
+-		}
++		(void) compare_record(target, relations, read.query.ppStmt);
+ 	}
+ 	if (ok && rc != SQLITE_DONE)
+ 	{

@@ -1,0 +1,13 @@
+# case: alternating
+# check: alternating barriers missed the idle commit deadline
+--- a/src/bin/pgcopydb/ld_apply.c
++++ b/src/bin/pgcopydb/ld_apply.c
+@@ -715,7 +715,7 @@
+ 	}
+ 	if (!state->hasRecord || (state->cut != 0 && state->endLSN > state->cut))
+ 	{
+-		return state->groupOpen ? WORKER_COMMIT : WORKER_IDLE;
++		return WORKER_IDLE;
+ 	}
+ 	if (state->waiting)
+ 	{

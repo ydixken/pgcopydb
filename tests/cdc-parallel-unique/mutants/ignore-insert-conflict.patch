@@ -1,0 +1,13 @@
+# case: conflict
+# check: worker reported done with a missing row after a conflict
+--- a/src/bin/pgcopydb/ld_transform.c
++++ b/src/bin/pgcopydb/ld_transform.c
+@@ -2174,6 +2174,8 @@
+ 
+ 			appendPQExpBufferStr(buf, ")");
+ 		}
++
++		appendPQExpBufferStr(buf, " ON CONFLICT DO NOTHING");
+ 
+ 		if (PQExpBufferBroken(buf))
+ 		{

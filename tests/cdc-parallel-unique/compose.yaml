@@ -1,0 +1,57 @@
+services:
+  source:
+    image: postgres:${PGVERSION:-16}
+    env_file:
+      - ../postgres.env
+    command: >
+      -c wal_level=logical
+      -c autovacuum=off
+      -c ssl=on
+      -c ssl_cert_file=/etc/ssl/certs/ssl-cert-snakeoil.pem
+      -c ssl_key_file=/etc/ssl/private/ssl-cert-snakeoil.key
+
+  target:
+    image: postgres:${PGVERSION:-16}
+    env_file:
+      - ../postgres.env
+    command: >
+      -c logging_collector=on
+      -c log_destination=jsonlog
+      -c log_rotation_age=0
+      -c log_rotation_size=0
+      -c ssl=on
+      -c ssl_cert_file=/etc/ssl/certs/ssl-cert-snakeoil.pem
+      -c ssl_key_file=/etc/ssl/private/ssl-cert-snakeoil.key
+
+  test:
+    image: cdc-parallel-unique
+    build: .
+    env_file:
+      - ../uris.env
+    environment:
+      PGCOPYDB_FOLLOW_MODE: performance
+      PGCOPYDB_OUTPUT_PLUGIN: pgoutput
+      CASE: ${CASE:-all}
+      PGCOPYDB_TEST_BINARY_DIR:
+    depends_on:
+      - source
+      - target
+    volumes:
+      - mutant-artifacts:/mutants:ro
+
+  mutants:
+    build:
+      context: ../..
+      target: build
+      args:
+        PGVERSION: ${PGVERSION:-16}
+    command: [bash, /usr/src/pgcopydb/tests/build-mutants.sh, cdc-parallel-unique]
+    environment:
+      PGCOPYDB_TEST_MUTANT:
+    volumes:
+      - mutant-artifacts:/mutants
+
+volumes:
+  mutant-artifacts:
+    external: true
+    name: "${PGCOPYDB_TEST_MUTANT_VOLUME:?}"

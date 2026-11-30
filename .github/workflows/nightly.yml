@@ -330,4 +330,6 @@ jobs:
           - cdc-perf-workers-fk
           - cdc-perf-workers-resume
           - cdc-perf-workers-idle
+          - cdc-parallel-barrier
+          - cdc-parallel-unique
     steps: *test-steps
