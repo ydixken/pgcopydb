@@ -404,15 +404,11 @@ copydb_wal_workers_source(CopyDataSpec *copySpecs, PGSQL *src)
 }
 
 
-/* holds no dot, so no --wal-high-traffic-tables list can equal it */
-#define FOLLOW_MODE_PERFORMANCE_TAG "performance"
-
-
 /*
- * copydb_check_reused_wal_workers refuses a re-used slot set up for other WAL
- * workers, and checks every worker slot without creating or copying one.
+ * copydb_check_reused_wal_workers verifies the saved worker setup and slots
+ * after the caller has checked the directory's follow mode.
  */
-static bool
+bool
 copydb_check_reused_wal_workers(CopyDataSpec *copySpecs,
 								StreamSpecs *specs,
 								ReplicationSlot *slot)
@@ -422,7 +418,7 @@ copydb_check_reused_wal_workers(CopyDataSpec *copySpecs,
 	char highTraffic[WAL_HIGH_TRAFFIC_TABLES_BUFSIZE] = { 0 };
 	bool found = false;
 
-	if (!catalog_read_wal_worker_setup(&(copySpecs->catalogs.source),
+	if (!catalog_read_wal_worker_setup(specs->sourceDB,
 									   &workers,
 									   highTraffic,
 									   sizeof(highTraffic),
@@ -449,6 +445,21 @@ copydb_check_reused_wal_workers(CopyDataSpec *copySpecs,
 				  copySpecs->walHighTrafficTables);
 		log_info("Use --restart to drop the replication setup and start over");
 		return false;
+	}
+
+	if (raw)
+	{
+		PGSQL src = { 0 };
+		if (!pgsql_init(&src, copySpecs->connStrings.source_pguri, PGSQL_CONN_SOURCE) ||
+			!pgsql_check_wal_worker_slot(&src, slot->slotName, slot->lsn))
+		{
+			log_fatal("Failed to re-use replication slot \"%s\" created at %X/%X, "
+					  "see above for details",
+					  slot->slotName, LSN_FORMAT_ARGS(slot->lsn));
+			return false;
+		}
+
+		return true;
 	}
 
 	if (walWorkers == 1)
@@ -624,6 +635,7 @@ copydb_create_logical_replication_slot(CopyDataSpec *copySpecs,
 
 	specs.slot.plugin = slot->plugin;
 	specs.followMode = copySpecs->followMode;
+	specs.sourceDB = &(copySpecs->catalogs.source);
 
 	/*
 	 * Now is the time to check if a previous command such as
@@ -772,7 +784,6 @@ copydb_create_logical_replication_slot(CopyDataSpec *copySpecs,
 
 	/* initialize catalog timeline history and create the output.db SQLite file */
 	specs.paths = copySpecs->cfPaths.cdc;
-	specs.sourceDB = &(copySpecs->catalogs.source);
 	specs.outputDB = &(copySpecs->catalogs.output);
 	specs.replayDB = &(copySpecs->catalogs.replay);
 	specs.private.startpos = slot->lsn;

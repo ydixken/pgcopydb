@@ -3336,7 +3336,7 @@ test_start_cut(const char *dir)
 	check(started && access(spool_file(seg, writer.dirname, 5, ".seg"), F_OK) != 0 &&
 		  strcmp(opened.segment.filename,
 				 spool_file(seg, writer.dirname, 8, ".seg")) == 0 &&
-		  opened.nextSeq == 9 && count(text, dirLine) == 2,
+		  opened.nextSeq == 9 && count(text, dirLine) == 3,
 		  "a segment file without its index file is deleted as a leftover of cleanup, and the directory synced");
 	kill_writer(&opened);
 
@@ -4417,8 +4417,8 @@ test_start_failures(const char *dir)
 	sformat(line, sizeof(line), "Failed to sync spool directory \"%s\"", writer.dirname);
 	mark = log_mark();
 
-	/* the sync of the cut relation log, then the one of the removal of the leftover */
-	fsyncSkips = 1;
+	/* The index deletion must be durable before removing the leftover. */
+	fsyncSkips = 2;
 	fsyncFailures = 1;
 	started = made && spool_writer_open(&opened, writer.dirname, 7, 2, 0, 50, storedW);
 	injected = fsyncFailures == 0;
@@ -4808,6 +4808,185 @@ test_cleanup(const char *dir)
 
 	check(refused,
 		  "a start under a stored W refuses a leftover of cleanup whose next segment has no valid header, and no file changes");
+}
+
+
+static void
+test_assignment_cleanup(const char *dir)
+{
+	SpoolWriter writer = { 0 };
+	SpoolWriter opened = { 0 };
+	char assignment[MAXPGPATH];
+	char index[MAXPGPATH];
+	char segment[MAXPGPATH];
+	char equal[MAXPGPATH];
+	uint64_t deleted = 0;
+	uint64_t freed = 0;
+
+	bool made = make_four(&writer, dir) &&
+				put_bytes(spool_file(assignment, writer.dirname, 5, ".asg"), -1, "abc",
+						  3) &&
+				put_bytes(spool_file(equal, writer.dirname, 6, ".asg"), -1, "def", 3);
+	uint64_t expected = 3 + file_size(spool_file(segment, writer.dirname, 5, ".seg")) +
+						file_size(spool_file(index, writer.dirname, 5, ".idx"));
+	bool dryRun = made && spool_cleanup(writer.dirname, 0xD230, true, &deleted, &freed);
+	check(dryRun && deleted == 1 && freed == expected &&
+		  file_size(assignment) == 3 && file_size(equal) == 3,
+		  "a dry run counts the bytes of a prunable assignment sidecar");
+
+	deleted = 0;
+	freed = 0;
+	bool cleaned = made && spool_cleanup(writer.dirname, 0xD230, false, &deleted, &freed);
+	check(cleaned && deleted == 1 && freed == expected &&
+		  access(assignment, F_OK) != 0 && file_size(equal) == 3,
+		  "cleanup removes the assignment sidecar only for a segment below the saved W");
+
+	SpoolHeader wrong = spoolHeader;
+	char header[SPOOL_HEADER_SIZE];
+	wrong.firstSeq = 7;
+	wrong.lastEndLSN = 0xD130;
+	spool_header_encode(&wrong, header);
+	made = make_four(&writer, dir) &&
+		   put_bytes(spool_file(assignment, writer.dirname, 5, ".asg"), -1, "abc", 3) &&
+		   put_bytes(spool_file(segment, writer.dirname, 6, ".seg"), 0, header,
+					 sizeof(header));
+	deleted = 0;
+	freed = 0;
+	cleaned = made && spool_cleanup(writer.dirname, 0xD230, false, &deleted, &freed);
+	check(made && !cleaned && deleted == 0 && file_size(assignment) == 3 &&
+		  file_size(spool_file(index, writer.dirname, 5, ".idx")) ==
+		  SPOOL_INDEX_RECORD_SIZE,
+		  "cleanup keeps all files when the successor header does not seal the segment");
+
+	for (int step = 0; step < 3; step++)
+	{
+		made = make_four(&writer, dir) &&
+			   put_bytes(spool_file(assignment, writer.dirname, 5, ".asg"), -1, "abc", 3);
+		spool_file(index, writer.dirname, 5, ".idx");
+		spool_file(segment, writer.dirname, 5, ".seg");
+		deleted = 0;
+		freed = 0;
+		fsyncSkips = step;
+		fsyncFailures = 1;
+		cleaned = made && spool_cleanup(writer.dirname, 0xD230, false, &deleted, &freed);
+		bool interrupted = fsyncFailures == 0 && !cleaned && deleted == 0 &&
+						   access(index, F_OK) != 0 &&
+						   (access(assignment, F_OK) == 0) == (step == 0) &&
+						   (access(segment, F_OK) == 0) == (step < 2);
+		fsyncFailures = 0;
+		fsyncSkips = 0;
+		bool started = made && spool_writer_open(&opened, writer.dirname, 7, 2, 0, 0,
+												 0xD230);
+		check(interrupted && started && access(assignment, F_OK) != 0 &&
+			  access(segment, F_OK) != 0,
+			  "startup completes cleanup after a failed directory sync in index, assignment, segment order");
+		kill_writer(&opened);
+	}
+
+	made = make_four(&writer, dir) &&
+		   unlink(spool_file(index, writer.dirname, 5, ".idx")) == 0 &&
+		   put_bytes(spool_file(assignment, writer.dirname, 5, ".asg"), -1, "abc", 3);
+	uint64_t insufficient[] = { 0, 0xD100, 0xD130 };
+	for (int i = 0; i < lengthof(insufficient); i++)
+	{
+		storedW = insufficient[i];
+		check(made && refused_twice(writer.dirname, 7, 0, 0, "stored replay LSN"),
+			  "startup preserves an assignment sidecar whose missing index has no saved replay proof");
+	}
+	storedW = 0;
+}
+
+
+static void
+test_validate_start(const char *dir)
+{
+	SpoolWriter writer = { 0 };
+	char index[MAXPGPATH];
+	char segment[MAXPGPATH];
+	char lock[MAXPGPATH];
+	char log[MAXPGPATH];
+	uint64_t durable = 0;
+	uint64_t nextSeq = 0;
+	uint64_t logEnd = 0;
+	bool retainedHeader = false;
+
+	bool made = make_four(&writer, dir);
+	uint64_t size = 0;
+	char *record = made ? slurp(spool_file(index, writer.dirname, 8, ".idx"), &size) :
+				   NULL;
+	char zeros[SPOOL_INDEX_RECORD_SIZE] = { 0 };
+	int64_t wholeLog = file_size(log_file(log, writer.dirname));
+	made = made && record != NULL && size == SPOOL_INDEX_RECORD_SIZE && wholeLog > 0 &&
+		   put_bytes(index, -1, zeros, sizeof(zeros)) && put_bytes(index, -1, record,
+																   size) &&
+		   put_bytes(log, -1, zeros, sizeof(zeros));
+
+	sformat(lock, sizeof(lock), "%s/%s", writer.dirname, SPOOL_LOCK_FILE);
+	char *before = dir_state(writer.dirname);
+	bool valid = made && spool_validate_start(writer.dirname, 7, 0xD430, 0xD130,
+											  &durable, &retainedHeader, &nextSeq,
+											  &logEnd);
+	char *after = dir_state(writer.dirname);
+	check(valid && retainedHeader && durable == 0xD430 && nextSeq == 9 &&
+		  logEnd == (uint64_t) wholeLog && before != NULL && after != NULL &&
+		  streq(before, after) && access(lock, F_OK) != 0,
+		  "read-only startup proves the indexed and relation log bounds without repairing the torn suffixes");
+
+	if (valid)
+	{
+		SpoolReader reader = { 0 };
+		bool found = false;
+		bool opened = spool_reader_open_before(&reader, writer.dirname, 0xD330,
+											   nextSeq, false, logEnd);
+		check(opened && spool_reader_next(&reader, &found) && found &&
+			  reader.record.seq == 8 &&
+			  spool_reader_next(&reader, &found) && !found && reader.relations.size ==
+			  logEnd,
+			  "a bounded reader ends at both validated bounds and ignores repairable damage past them");
+		spool_reader_close(&reader);
+		opened = truncate(index, 0) == 0 &&
+				 spool_reader_open_before(&reader, writer.dirname, 0xD330,
+										  nextSeq, false, logEnd);
+		check(opened && !spool_reader_next(&reader, &found),
+			  "a bounded reader refuses EOF before the validated index bound");
+		spool_reader_close(&reader);
+	}
+
+	made = make_four(&writer, dir) &&
+		   unlink(spool_file(index, writer.dirname, 7, ".idx")) == 0 &&
+		   unlink(spool_file(segment, writer.dirname, 7, ".seg")) == 0;
+	before = dir_state(writer.dirname);
+	valid = made && spool_validate_start(writer.dirname, 7, 0xD430, 0xD130,
+										 &durable, &retainedHeader, &nextSeq, &logEnd);
+	after = dir_state(writer.dirname);
+	check(made && !valid && before != NULL && after != NULL && streq(before, after),
+		  "read-only startup refuses a missing segment above the saved W without changing the spool");
+
+	made = make_four(&writer, dir) &&
+		   unlink(spool_file(index, writer.dirname, 5, ".idx")) == 0 &&
+		   unlink(spool_file(segment, writer.dirname, 5, ".seg")) == 0;
+	before = dir_state(writer.dirname);
+	valid = made && spool_validate_start(writer.dirname, 7, 0xD430, 0xD030,
+										 &durable, &retainedHeader, &nextSeq, &logEnd);
+	after = dir_state(writer.dirname);
+	check(made && !valid && before != NULL && after != NULL && streq(before, after),
+		  "read-only startup refuses a retained prefix that starts after the saved W");
+
+	SpoolHeader fresh = { .firstSeq = SPOOL_FIRST_SEQ, .systemId = 7, .timeline = 2 };
+	made = new_writer(&writer, dir, &fresh, 0);
+	kill_writer(&writer);
+	valid = made && spool_validate_start(writer.dirname, 7, 0, 0,
+										 &durable, &retainedHeader, &nextSeq, &logEnd);
+	check(valid && retainedHeader && durable == 0 && nextSeq == SPOOL_FIRST_SEQ &&
+		  logEnd == 0,
+		  "read-only startup distinguishes a valid empty header from missing evidence");
+
+	made = made && truncate(writer.segment.filename, SPOOL_HEADER_SIZE - 1) == 0;
+	valid = made && spool_validate_start(writer.dirname, 7, 0, 0,
+										 &durable, &retainedHeader, &nextSeq, &logEnd);
+	check(valid && !retainedHeader && durable == 0 &&
+		  file_size(writer.segment.filename) == SPOOL_HEADER_SIZE - 1,
+		  "read-only startup reports a recreatable torn first header without repairing it");
 }
 
 
@@ -6705,6 +6884,8 @@ main(int argc, char **argv)
 	test_flush(dir);
 	test_start_failures(dir);
 	test_cleanup(dir);
+	test_assignment_cleanup(dir);
+	test_validate_start(dir);
 	test_reader(dir);
 	test_reader_failures(dir);
 	test_index_chunks(dir);

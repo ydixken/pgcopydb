@@ -40,6 +40,8 @@ static char origin1[] = "dispatch_supervisor_w1";
 static int reportFD;
 static int finishGateFD;
 static SupervisorCase scenario;
+static uint64_t gapDurable;
+static bool interruptReceive;
 
 
 static void
@@ -606,6 +608,31 @@ receive_quiet_cut(StreamSpecs *specs)
 
 
 static bool
+receive_gap(StreamSpecs *specs)
+{
+	DatabaseCatalog *catalog = specs->sourceDB;
+	CopyDBSentinel sentinel = { 0 };
+	check(sentinel_get(catalog, &sentinel) && pipeline_state_start(catalog, "receive", 1),
+		  "replace the last receive row on every gap restart");
+	if (interruptReceive)
+	{
+		return false;
+	}
+	uint64_t endpos = sentinel.endpos;
+	shared_store(&specs->shared->durableSeq, gapDurable);
+	shared_store(&specs->shared->receiveReady, 1);
+	if (endpos == 4 || endpos == 6)
+	{
+		check(wait_replay(catalog, 3),
+			  "store the applied prefix before certifying the gap");
+	}
+	uint64_t confirm = endpos == 6 ? 5 : endpos;
+	return publish_receive_cut(specs, endpos, confirm, gapDurable == 1 ? 3 :
+							   (gapDurable == 2 ? 7 : 9));
+}
+
+
+static bool
 read_event(int fd, void *value, size_t size)
 {
 	struct pollfd ready = { .fd = fd, .events = POLLIN };
@@ -623,18 +650,19 @@ receive_restart_fixture(StreamSpecs *specs)
 		  pipeline_state_start(catalog, "receive", 1),
 		  "start receive at the current endpos");
 	uint64_t endpos = sentinel.endpos;
-	if (endpos == 6)
+	if (endpos == 7)
 	{
-		shared_store(&shared->durableSeq, 2);
+		shared_store(&shared->durableSeq, 1);
 		shared_store(&shared->receiveReady, 1);
 		check(wait_replay(catalog, 3), "store W before the final endpos change");
-		record_receive_cut(specs, 6, 7);
+		shared_store(&shared->durableSeq, 2);
+		record_receive_cut(specs, 7, 7);
 		char release = 0;
 		check(write(reportFD, &endpos, sizeof(endpos)) == sizeof(endpos) &&
 			  read_event(finishGateFD, &release, 1),
 			  "wait for the terminal catalog writer gate");
-		shared_store(&shared->confirmLSN, 5);
-		shared_store(&shared->doneLSN, 6);
+		shared_store(&shared->confirmLSN, 7);
+		shared_store(&shared->doneLSN, 7);
 		return true;
 	}
 	check(write(reportFD, &endpos, sizeof(endpos)) == sizeof(endpos),
@@ -678,7 +706,7 @@ replace_finishing_endpos(DatabaseCatalog *catalog, PGSQL *target,
 						 pid_t supervisor, int report, int release)
 {
 	uint64_t endpos = 0;
-	if (!read_event(report, &endpos, sizeof(endpos)) || endpos != 6 ||
+	if (!read_event(report, &endpos, sizeof(endpos)) || endpos != 7 ||
 		!catalog_open(catalog) || !catalog_begin(catalog, true))
 	{
 		return false;
@@ -688,7 +716,7 @@ replace_finishing_endpos(DatabaseCatalog *catalog, PGSQL *target,
 	ready = ready && wait_children_reaped(supervisor);
 #else
 	(void) supervisor;
-	for (int attempt = 0; ready && attempt < 500 && !target_at_cut(target, 5, "a");
+	for (int attempt = 0; ready && attempt < 500 && !target_at_cut(target, 7, "ab");
 		 attempt++)
 	{
 		pg_usleep(10000L);
@@ -696,7 +724,7 @@ replace_finishing_endpos(DatabaseCatalog *catalog, PGSQL *target,
 #endif
 
 	/* The writer transaction blocks an old marker while the workers settle. */
-	bool updated = ready && target_at_cut(target, 5, "a") &&
+	bool updated = ready && target_at_cut(target, 7, "ab") &&
 				   catalog_execute(catalog,
 								   "update sentinel set endpos = '0/4' where id = 1");
 	bool committed = updated ? catalog_commit(catalog) : catalog_rollback(catalog);
@@ -771,6 +799,319 @@ reset_target(PGSQL *target, char *lsn)
 }
 
 
+static bool
+gap_origins(PGSQL *target, uint64_t first, uint64_t second)
+{
+	uint64_t a = 0, b = 0;
+	return pgsql_replication_origin_progress(target, origin0, true, &a) &&
+		   pgsql_replication_origin_progress(target, origin1, true, &b) &&
+		   a == first && b == second;
+}
+
+
+/* The idle worker blocks in its empty finish transaction until its peer commits. */
+static void
+stop_second_gap_move(CopyDataSpec *copy, StreamSpecs *specs, PGSQL *target)
+{
+	PGSQL blocker = { 0 };
+	check(pgsql_execute(target, "create schema gap_test") &&
+		  pgsql_execute(target,
+						"create function gap_test.txid_current() returns bigint language plpgsql as $$ "
+						"begin if pg_replication_origin_session_progress(false) = '0/1'::pg_lsn "
+						"and txid_current_if_assigned() is null and exists "
+						"(select 1 from public.dispatch_supervisor where id = 'a') then "
+						"perform pg_advisory_xact_lock(784353); raise exception 'stop before finish'; "
+						"end if; return pg_catalog.txid_current(); end $$") &&
+		  pgsql_init(&blocker, specs->connStrings->target_pguri, PGSQL_CONN_TARGET) &&
+		  pgsql_begin(&blocker) && pgsql_execute(&blocker,
+												 "select pg_advisory_xact_lock(784353)")
+		  &&
+		  setenv("PGOPTIONS", "-c search_path=gap_test,pg_catalog,public", 1) == 0,
+		  "install the gate on the idle worker's origin move");
+	pid_t supervisor = fork_supervisor(copy, specs, -1);
+	check(unsetenv("PGOPTIONS") == 0 && wait_for_blocked_insert(&blocker,
+																specs->connStrings->
+																target_pguri),
+		  "observe the idle worker inside its empty finish transaction");
+	for (int i = 0; i < 500 && !gap_origins(target, 5, 1); i++)
+	{
+		pg_usleep(10000L);
+	}
+	check(gap_origins(target, 5, 1) && pgsql_rollback(&blocker) &&
+		  supervisor_reaped(supervisor, 2) && gap_origins(target, 5, 1) &&
+		  pgsql_execute(target, "drop function gap_test.txid_current()") &&
+		  pgsql_execute(target, "drop schema gap_test"),
+		  "fail after only one worker durably moved into the WAL gap");
+}
+
+
+static void
+check_unchanged_refusal(CopyDataSpec *copy, StreamSpecs *specs)
+{
+	DatabaseCatalog *catalog = specs->sourceDB;
+	char *before = NULL, *after = NULL;
+	long size = 0, afterSize = 0;
+	check(read_file(catalog->dbfile, &before, &size) && size > 0 &&
+		  supervisor_reaped(fork_supervisor(copy, specs, -1), 2) &&
+		  read_file(catalog->dbfile, &after, &afterSize) && size == afterSize &&
+		  memcmp(before, after, size) == 0,
+		  "refuse unexplained gap progress before writing the catalog");
+	free(before);
+	free(after);
+}
+
+
+static void
+refuse_gap(CopyDataSpec *copy, StreamSpecs *specs, char *sql)
+{
+	DatabaseCatalog *catalog = specs->sourceDB;
+	check(catalog_open(catalog) && catalog_execute(catalog,
+												   "create table saved_gap as select finish_gap from sentinel")
+		  &&
+		  catalog_execute(catalog, sql) && catalog_close(catalog),
+		  "save the real finish interval and install an unexplained origin");
+	check_unchanged_refusal(copy, specs);
+	check(catalog_open(catalog) && catalog_execute(catalog,
+												   "update sentinel set finish_gap=(select finish_gap from saved_gap)")
+		  &&
+		  catalog_execute(catalog, "drop table saved_gap") && catalog_close(catalog),
+		  "restore the originally certified interval");
+}
+
+
+static void
+assign_gap_suffix(const char *dirname)
+{
+	char path[MAXPGPATH];
+	sformat(path, sizeof(path), "%s/0000000000000001.asg", dirname);
+	int fd = open(path, O_WRONLY | O_APPEND);
+	check(fd >= 0, "open the existing assignment prefix");
+	for (int i = 0; i < 2; i++)
+	{
+		SpoolAssignmentRecord assignment = {
+			.seq = 2 + i, .endLSN = 7 + i * 2, .worker = 0
+		};
+		char bytes[SPOOL_ASSIGNMENT_RECORD_MAX];
+		size_t size = spool_assignment_encode(&assignment, bytes);
+		check(size > 0 && write(fd, bytes, size) == (ssize_t) size,
+			  "assign both suffix commits to worker zero");
+	}
+	check(fsync(fd) == 0 && close(fd) == 0, "sync the suffix assignments");
+}
+
+
+static void
+check_gap_repair_bound(const char *dirname)
+{
+	char path[MAXPGPATH];
+	sformat(path, sizeof(path), "%s/0000000000000001.idx", dirname);
+	int fd = open(path, O_RDWR);
+	off_t offset = SPOOL_INDEX_RECORD_SIZE;
+	char original, torn;
+	check(fd >= 0 && pread(fd, &original, 1, offset) == 1,
+		  "read the second of three retained index records");
+	torn = original ^ 1;
+	uint64_t durable = 0, before = 0, relations = 0;
+	bool header = false;
+	FollowCheckpoint gap = {
+		.lowWaterMark = 3, .finishWatermark = 3, .finishConfirm =
+			5
+	};
+	check(pwrite(fd, &torn, 1, offset) == 1 &&
+		  spool_validate_start(dirname, 7, 3, 3, &durable, &header, &before,
+							   &relations) &&
+		  header && durable == 3 && before == 2 &&
+		  follow_checkpoint_resume_gap(dirname, 3, &gap, before) &&
+		  !follow_checkpoint_resume_gap(dirname, 3, &gap, 0),
+		  "prove the gap through the retained index before its repairable torn tail");
+	check(pwrite(fd, &original, 1, offset) == 1 && close(fd) == 0,
+		  "restore the complete suffix for replay");
+}
+
+
+static void
+test_disjoint_gap(CopyDataSpec *copy, StreamSpecs *specs, PGSQL *target, FollowCheckpoint
+				  applied)
+{
+	DatabaseCatalog *catalog = specs->sourceDB;
+	char *restorePrefix = "update sentinel set replay_lsn='0/3', "
+						  "required_origins=x'00000000000000030000000000000001'";
+	check(applied.lowWaterMark == 9 && applied.required[0] == 9 && applied.required[1] ==
+		  1 &&
+		  pgsql_replication_origin_drop(target, origin1) &&
+		  pgsql_replication_origin_create(target, origin1) &&
+		  pgsql_replication_origin_advance(target, origin1, "0/4") &&
+		  catalog_open(catalog) && catalog_execute(catalog, restorePrefix) &&
+		  sentinel_update_endpos(catalog, 8) && sentinel_get_checkpoint(catalog, 2,
+																		&applied) &&
+		  applied.finishWatermark == 3 && applied.finishConfirm == 5,
+		  "restore the interval after both suffix commits and before the next checkpoint store");
+	FollowCheckpointCursor cursor = { 0 };
+	FollowWorkerProgress progress[2] = {
+		{ .progress = 9 }, { .progress = 4 }
+	};
+	bool ready = false;
+	check(follow_checkpoint_open(&cursor, specs->paths.dir, applied.lowWaterMark) &&
+		  follow_checkpoint_walk(&cursor, &applied, progress, 2, 3) &&
+		  applied.lowWaterMark == 9 && applied.required[0] == 9 && applied.required[1] ==
+		  1,
+		  "reconstruct the indexed W and floors with the idle origin in the preceding gap");
+	follow_checkpoint_close(&cursor);
+	FollowCheckpoint disk = { 0 };
+	check(sentinel_store_finish_gap(catalog, 2, &applied, 10, 10, &ready) && !ready &&
+		  sentinel_get_checkpoint(catalog, 2, &disk) && disk.lowWaterMark == 3 &&
+		  disk.finishConfirm == 5 &&
+		  sentinel_update_endpos(catalog, 10) &&
+		  catalog_execute(catalog,
+						  "create trigger fail_second_gap before update of finish_gap on sentinel "
+						  "begin select raise(ignore); end") &&
+		  !sentinel_store_finish_gap(catalog, 2, &applied, 10, 10, &ready) && !ready &&
+		  sentinel_get_checkpoint(catalog, 2, &disk) && disk.lowWaterMark == 3 &&
+		  disk.finishConfirm == 5,
+		  "preserve the old gap and indexed floors on a changed endpos or failed replacement");
+	check(catalog_execute(catalog, "drop trigger fail_second_gap") &&
+		  sentinel_store_finish_gap(catalog, 2, &applied, 10, 10, &ready) && ready &&
+		  sentinel_get_checkpoint(catalog, 2, &disk) && disk.lowWaterMark == 9 &&
+		  disk.required[0] == 9 && disk.required[1] == 1 && disk.finishWatermark == 9 &&
+		  disk.finishConfirm == 10 &&
+		  catalog_close(catalog) && pgsql_replication_origin_advance(target, origin0,
+																	 "0/A"),
+		  "durably cover the old idle origin before publishing the disjoint interval");
+	specs->endpos = 8;
+	check(supervisor_reaped(fork_supervisor(copy, specs, -1), 0) && target_at_cut(target,
+																				  10,
+																				  "abc"),
+		  "resume when only the active origin moved into the second gap");
+	check_terminal(catalog, 8, &disk, false);
+
+	check(pgsql_replication_origin_drop(target, origin0) &&
+		  pgsql_replication_origin_create(target, origin0) &&
+		  pgsql_replication_origin_advance(target, origin0, "0/9") &&
+		  pgsql_replication_origin_drop(target, origin1) &&
+		  pgsql_replication_origin_create(target, origin1) &&
+		  pgsql_replication_origin_advance(target, origin1, "0/8") &&
+		  catalog_open(catalog) && catalog_execute(catalog, restorePrefix) &&
+		  catalog_execute(catalog, "update sentinel set finish_gap=null") &&
+		  catalog_close(catalog),
+		  "install an unassigned origin below the peer's recoverable W and above stored W");
+	check_unchanged_refusal(copy, specs);
+}
+
+
+static void
+test_gap_resume(ConnStrings *connections, PGSQL *target, bool partial)
+{
+	reset_target(target, "0/1");
+	DatabaseCatalog catalog = { .type = DATABASE_CATALOG_TYPE_SOURCE };
+	CopyDataSpec copy = { .walWorkers = 2, .followMode = FOLLOW_MODE_PERFORMANCE };
+	StreamSpecs specs = {
+		.sourceDB = &catalog, .connStrings = connections, .walWorkers = 2,
+		.followMode = FOLLOW_MODE_PERFORMANCE, .mode = STREAM_MODE_CATCHUP,
+		.origin = "dispatch_supervisor", .slot.plugin = STREAM_PLUGIN_PGOUTPUT,
+		.paths.dir = "/tmp/dispatch-gap-XXXXXX", .startpos = 1,
+		.endpos = partial ? 6 : 4, .prefetch = { .name = "receive", .command =
+													 receive_gap }
+	};
+	gapDurable = partial ? 2 : 1;
+	uint64_t confirm = partial ? 5 : 4;
+	check(mkdtemp(specs.paths.dir) != NULL, "create the gap resume directory");
+	sformat(catalog.dbfile, sizeof(catalog.dbfile), "%s/source.db", specs.paths.dir);
+	check(catalog_init(&catalog) && sentinel_setup(&catalog, 1, specs.endpos, false) &&
+		  sentinel_update_apply(&catalog, true) &&
+		  catalog_write_wal_workers(&catalog, 2, "performance", NULL, 0) &&
+		  catalog_execute(&catalog,
+						  "create trigger fail_gap before update of finish_gap on sentinel "
+						  "begin select raise(ignore); end") && catalog_close(
+			  &catalog),
+		  "make the initial durable gap write fail");
+	write_spool(specs.paths.dir, gapDurable);
+	FollowCheckpoint prefix = { .lowWaterMark = 3, .required = { 3, 1 } };
+	check(supervisor_reaped(fork_supervisor(&copy, &specs, -1), 2) &&
+		  gap_origins(target, 3, 1),
+		  "keep both origins at committed work when certification fails");
+	check_terminal(&catalog, specs.endpos, &prefix, true);
+	check(catalog_open(&catalog) && catalog_execute(&catalog, "drop trigger fail_gap") &&
+		  catalog_execute(&catalog,
+						  "create trigger fail_gap_marker before insert on pipeline_state "
+						  "when new.process_name='apply' and new.run_state='done' "
+						  "begin select raise(abort, 'stop before marker'); end")
+		  &&
+		  catalog_close(&catalog),
+		  "allow the origin moves and interrupt the old completion");
+	copy.resume = specs.resume = true;
+	if (partial)
+	{
+		stop_second_gap_move(&copy, &specs, target);
+	}
+	else
+	{
+		check(supervisor_reaped(fork_supervisor(&copy, &specs, -1), 2) &&
+			  target_at_cut(target, confirm, "a"),
+			  "settle all gap origins before the marker fails");
+	}
+	check_terminal(&catalog, specs.endpos, &prefix, true);
+
+	FollowCheckpoint saved = { 0 };
+	check(catalog_open(&catalog) && sentinel_get_checkpoint(&catalog, 2, &saved) &&
+		  saved.finishWatermark == 3 && saved.finishConfirm == confirm &&
+		  catalog_execute(&catalog, "drop trigger fail_gap_marker") && catalog_close(
+			  &catalog),
+		  "persist the safe confirm separately from the applied worker floors");
+	specs.endpos = 2;
+	refuse_gap(&copy, &specs, "update sentinel set finish_gap=null");
+	if (partial)
+	{
+		refuse_gap(&copy, &specs,
+				   "update sentinel set finish_gap=x'00000000000000030000000000000006'");
+	}
+	interruptReceive = true;
+	check(supervisor_reaped(fork_supervisor(&copy, &specs, -1), 2),
+		  "interrupt a replacement receiver after it clears its prior done row");
+	interruptReceive = false;
+	check_terminal(&catalog, 2, &prefix, true);
+	check(supervisor_reaped(fork_supervisor(&copy, &specs, -1), 0) &&
+		  target_at_cut(target, confirm, "a"),
+		  "finish a lowered endpos from only durable gap evidence");
+	check_terminal(&catalog, 2, &prefix, false);
+
+	if (!partial)
+	{
+		specs.endpos = 5;
+		check(supervisor_reaped(fork_supervisor(&copy, &specs, -1), 0) && target_at_cut(
+				  target, 5, "a") &&
+			  pgsql_replication_origin_drop(target, origin1) &&
+			  pgsql_replication_origin_create(target, origin1) &&
+			  pgsql_replication_origin_advance(target, origin1, "0/4"),
+			  "retain an idle origin inside the extended interval at the same indexed W");
+		specs.endpos = 2;
+		check(supervisor_reaped(fork_supervisor(&copy, &specs, -1), 0) && target_at_cut(
+				  target, 5, "a"),
+			  "settle the interior origin on a fresh process at a lower endpos");
+		check_terminal(&catalog, 2, &prefix, false);
+	}
+
+	write_spool(specs.paths.dir, 3);
+	if (!partial)
+	{
+		check_gap_repair_bound(specs.paths.dir);
+		assign_gap_suffix(specs.paths.dir);
+	}
+	gapDurable = 3;
+	specs.endpos = 9;
+	check(supervisor_reaped(fork_supervisor(&copy, &specs, -1), 0) && target_at_cut(
+			  target, 9, "abc"),
+		  "replay the previously excluded commits exactly once after raising endpos");
+	check_cut_assignments(specs.paths.dir, 3, false, &prefix);
+	check_terminal(&catalog, 9, &prefix, false);
+	if (!partial)
+	{
+		test_disjoint_gap(&copy, &specs, target, prefix);
+	}
+	(void) semaphore_finish(&catalog.sema);
+	check(rmtree(specs.paths.dir, true), "remove the recovered gap fixture");
+}
+
+
 static void
 test_cut(ConnStrings *connections, PGSQL *target, CutCase testCase)
 {
@@ -786,7 +1127,7 @@ test_cut(ConnStrings *connections, PGSQL *target, CutCase testCase)
 		.followMode = FOLLOW_MODE_PERFORMANCE, .mode = STREAM_MODE_CATCHUP,
 		.origin = "dispatch_supervisor", .slot.plugin = STREAM_PLUGIN_PGOUTPUT,
 		.paths.dir = "/tmp/dispatch-supervisor-cut-XXXXXX", .startpos = 1,
-		.endpos = lowered ? 0 : (gap ? 12 : 6),
+		.endpos = lowered ? 0 : (gap ? 12 : (finishRestart ? 7 : 6)),
 		.prefetch = { .name = "receive", .command = lowered ? receive_lowered_cut :
 													receive_quiet_cut }
 	};
@@ -823,7 +1164,7 @@ test_cut(ConnStrings *connections, PGSQL *target, CutCase testCase)
 		check(catalog_execute(&catalog,
 							  "create trigger reject_stale_cut before insert on pipeline_state "
 							  "when new.process_name = 'apply' and new.run_state = 'done' "
-							  "and new.run_end_lsn = '0/6' "
+							  "and new.run_end_lsn = '0/7' "
 							  "begin select raise(abort, 'reject stale cut marker'); end"),
 			  "reject a stale terminal marker for the superseded endpos");
 	}
@@ -854,8 +1195,10 @@ test_cut(ConnStrings *connections, PGSQL *target, CutCase testCase)
 			  "finish at the cut only when the marker can be written, and reap every process");
 	}
 	FollowCheckpoint expected;
-	check_cut_assignments(specs.paths.dir, lowered ? 3 : 1, lowered, &expected);
-	check(target_at_cut(target, lowered ? 9 : 5, lowered ? "abc" : "a"),
+	check_cut_assignments(specs.paths.dir, lowered ? 3 : (finishRestart ? 2 : 1),
+						  lowered, &expected);
+	check(target_at_cut(target, lowered ? 9 : (finishRestart ? 7 : 5),
+						lowered ? "abc" : (finishRestart ? "ab" : "a")),
 		  "commit exactly the target prefix and flush both origins at the confirm position");
 	if (failMarker)
 	{
@@ -1039,6 +1382,8 @@ main(int argc, char **argv)
 	test_cut(&connections, &target, MARKER_FAILURE);
 	test_cut(&connections, &target, GAP_RESTART);
 	test_cut(&connections, &target, FINISH_RESTART);
+	test_gap_resume(&connections, &target, true);
+	test_gap_resume(&connections, &target, false);
 	test_bootstrap_cut(&connections, &target);
 	check(pgsql_replication_origin_drop(&target, origin0) &&
 		  pgsql_replication_origin_drop(&target, origin1) &&

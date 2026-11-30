@@ -3,7 +3,7 @@ Apply from the repository root with git apply, and never commit it applied.
 
 --- a/src/bin/pgcopydb/ld_spool.c
 +++ b/src/bin/pgcopydb/ld_spool.c
-@@ -2204,18 +2204,6 @@
+@@ -2326,18 +2326,6 @@
  			 * decides whether that cut is safe. The read goes on past that
  			 * gap, because what the cut drops decides it (A47).
  			 */
@@ -19,6 +19,6 @@ Apply from the repository root with git apply, and never commit it applied.
 -				continue;
 -			}
 -
- 			tail->last = record;
- 			tail->keep = at + i + SPOOL_INDEX_RECORD_SIZE;
- 		}
+ 			if (checkOrder &&
+ 				(record.seq != tail->header.firstSeq + tail->keep /
+ 				 SPOOL_INDEX_RECORD_SIZE ||

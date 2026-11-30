@@ -706,7 +706,7 @@ case_removal() {
 # transaction that the slot reported as flushed.
 #
 case_power() {
-    local endpos total=0
+    local assignment endpos total=0
 
     setup
     rounds 1 40
@@ -740,6 +740,15 @@ case_power() {
 
     test "${total}" -gt 0 ||
         fail 'the power loss cut no byte and removed no file, so it proves nothing'
+
+    assignment=$(lowest_seg)
+    assignment=${assignment%.seg}.asg
+    test ! -e "${assignment}" || fail 'one-worker receive created an assignment log'
+    printf 'durable-unsynced' > "${assignment}"
+    printf 'Synced spool file "%s" at 7 bytes\n' "${assignment}" > "${TMPDIR}/p-asg.log"
+    cut_to_last_sync "${TMPDIR}/p-asg.log"
+    check 'power loss cuts an assignment log to its synced length' durable "$(cat "${assignment}")"
+    rm "${assignment}"
 
     pgcopydb stream sentinel set apply > /dev/null
     catchup "$(spool_last)" catchup
@@ -776,7 +785,7 @@ cut_to_last_sync() {
     local f synced size
     cut_count=0
 
-    for f in "${spool}"/*.seg "${spool}"/*.idx "${spool}/relation.log"; do
+    for f in "${spool}"/*.seg "${spool}"/*.idx "${spool}"/*.asg "${spool}/relation.log"; do
         test -f "${f}" || continue
         synced=$(sed -n "s|.*Synced spool file \"${f}\" at \([0-9]*\) bytes.*|\1|p" "$1" | tail -1)
         test -n "${synced}" || continue

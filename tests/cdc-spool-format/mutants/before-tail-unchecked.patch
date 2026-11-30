@@ -3,12 +3,12 @@ Apply from the repository root with git apply, and never commit it applied.
 
 --- a/src/bin/pgcopydb/ld_spool.c
 +++ b/src/bin/pgcopydb/ld_spool.c
-@@ -2305,7 +2305,7 @@
+@@ -2863,7 +2863,7 @@
  	uint64_t synced = start->removed ? start->before.last.relationLogEnd :
  					  start->last.last.relationLogEnd;
  
 -	if ((start->tail != NULL && !spool_tail_check(start->tail)) ||
 +	if ((start->tail == &start->last && !spool_tail_check(start->tail)) ||
- 		!spool_relations_read(&start->relations, dirname, synced))
+ 		!spool_relations_read(&start->relations, dirname, synced, readOnly))
  	{
  		return false;

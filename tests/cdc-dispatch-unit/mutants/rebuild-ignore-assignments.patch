@@ -1,0 +1,23 @@
+# check: new work follows the pending writer and skips the committed peer wait
+--- a/src/bin/pgcopydb/ld_dispatch.c
++++ b/src/bin/pgcopydb/ld_dispatch.c
+@@ -1384,11 +1384,18 @@
+ 		return false;
+ 	}
+ 	state->keys.barrier = record->barrier ? BARRIER_RELATION : BARRIER_NONE;
+ 	*barrierWorker = record->barrier ? record->worker : workers;
+ 	*barrierEnd = record->endLSN;
+-	return dispatch_map_replay(&state->map, txn, record->worker, &state->keys,
++	DispatchAssignment reassigned;
++	if (!dispatch_assign(&state->map, txn, &state->keys, state->workers,
++						 workers, &reassigned))
++	{
++		return false;
++	}
++	progress = state->workers[reassigned.worker].progress;
++	return dispatch_map_replay(&state->map, txn, reassigned.worker, &state->keys,
+ 							   state->watermark, progress);
+ }
+ 
+ 
+ static bool

@@ -3,14 +3,14 @@ Apply from the repository root with git apply, and never commit it applied.
 
 --- a/src/bin/pgcopydb/ld_spool.c
 +++ b/src/bin/pgcopydb/ld_spool.c
-@@ -2263,8 +2263,8 @@
+@@ -2821,8 +2821,8 @@
  
  	if (start->removed && before > 0)
  	{
 -		if (!spool_tail_read(&start->before, dirname, before,
--							 spool_listed(indexes, before)) ||
+-							 spool_listed(indexes, before), readOnly) ||
 +		if ((!spool_tail_read(&start->before, dirname, before,
-+							  spool_listed(indexes, before)) && false) ||
++							 spool_listed(indexes, before), readOnly) && false) ||
  			!spool_tail_source(&start->before, fresh->systemId))
  		{
  			return false;

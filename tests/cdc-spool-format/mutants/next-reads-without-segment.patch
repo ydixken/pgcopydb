@@ -3,8 +3,8 @@ Apply from the repository root with git apply, and never commit it applied.
 
 --- a/src/bin/pgcopydb/ld_spool.c
 +++ b/src/bin/pgcopydb/ld_spool.c
-@@ -2722,7 +2722,7 @@
- 			}
+@@ -3774,7 +3774,7 @@
+ 			return true;
  		}
  
 -		if (reader->segment > 0 && !spool_reader_read(reader))

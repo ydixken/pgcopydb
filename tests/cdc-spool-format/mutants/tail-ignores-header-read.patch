@@ -3,23 +3,21 @@ Apply from the repository root with git apply, and never commit it applied.
 
 --- a/src/bin/pgcopydb/ld_spool.c
 +++ b/src/bin/pgcopydb/ld_spool.c
-@@ -1966,12 +1966,13 @@
+@@ -2376,13 +2376,14 @@
  	sformat(tail->segment.filename, MAXPGPATH, "%s/%016" PRIX64 ".seg", dirname, seq);
  	sformat(tail->index, MAXPGPATH, "%s/%016" PRIX64 ".idx", dirname, seq);
  
--	if (!spool_file_open(&tail->segment, O_RDWR | O_APPEND) ||
+-	if (!spool_file_open(&tail->segment, readOnly ? O_RDONLY : O_RDWR | O_APPEND) ||
 -		!spool_read_header(tail->segment.fd, tail->segment.filename,
 -						   &tail->header, &tail->headed))
--	{
--		return false;
--	}
-+	if (!spool_file_open(&tail->segment, O_RDWR | O_APPEND))
-+	{
-+		return false;
-+	}
-+
-+	(void) spool_read_header(tail->segment.fd, tail->segment.filename,
-+							 &tail->header, &tail->headed);
++	if (!spool_file_open(&tail->segment, readOnly ? O_RDONLY : O_RDWR | O_APPEND))
+ 	{
+ 		return false;
+ 	}
  
++	(void) spool_read_header(tail->segment.fd, tail->segment.filename,
++						   &tail->header, &tail->headed);
++
  	if (!indexed)
  	{
+ 		return true;

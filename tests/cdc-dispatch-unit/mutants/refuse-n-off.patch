@@ -1,0 +1,16 @@
+# check: resume refuses a changed WAL worker count
+--- a/src/bin/pgcopydb/snapshot.c
++++ b/src/bin/pgcopydb/snapshot.c
+@@ -429,11 +429,11 @@
+ 	}
+ 
+ 	/* copydb_check_cdc_layout already refused a directory of the other mode */
+ 	bool raw = stream_uses_raw_spool(specs);
+ 
+-	if (workers != walWorkers ||
++	if ((!raw && workers != walWorkers) ||
+ 		(!raw && !streq(highTraffic, copySpecs->walHighTrafficTables)))
+ 	{
+ 		log_fatal("Failed to re-use replication slot \"%s\": it was set up "
+ 				  "with --wal-workers %d --wal-high-traffic-tables \"%s\", "
+ 				  "this run uses --wal-workers %d "

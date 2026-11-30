@@ -2660,14 +2660,69 @@ StreamActionIsInternal(StreamAction action)
 }
 
 
+static bool
+stream_check_retained_sentinel(DatabaseCatalog *sourceDB)
+{
+	CopyDBSentinel sentinel = { 0 };
+	if (!sentinel_get(sourceDB, &sentinel))
+	{
+		log_error("Could not read a valid sentinel in catalog \"%s\"; "
+				  "retained replication slots require their recovery state",
+				  sourceDB->dbfile);
+		return false;
+	}
+
+	return true;
+}
+
+
+static bool
+stream_check_retained_origins(CopyDataSpec *copySpecs, StreamSpecs *streamSpecs)
+{
+	PGSQL dst = { 0 };
+	if (!pgsql_init(&dst, copySpecs->connStrings.target_pguri, PGSQL_CONN_TARGET))
+	{
+		return false;
+	}
+
+	for (int k = 0; k < streamSpecs->walWorkers; k++)
+	{
+		char workerOrigin[NAMEDATALEN] = { 0 };
+		sformat(workerOrigin, sizeof(workerOrigin), "%s_w%d", streamSpecs->origin, k);
+		char *name = k == 0 ? streamSpecs->origin : workerOrigin;
+		uint32_t oid = 0;
+
+		if (!pgsql_replication_origin_oid(&dst, name, &oid))
+		{
+			return false;
+		}
+		if (oid == 0)
+		{
+			log_error("Replication origin \"%s\" is missing; retained replication "
+					  "slots require their recovery state", name);
+			return false;
+		}
+	}
+
+	return true;
+}
+
+
 /*
- * stream_setup_source_database sets up the source database with a sentinel
- * table, and the target database with a replication origin.
+ * A retained single-slot run needs the original worker origins to distinguish
+ * applied transactions from pending ones.
  */
 bool
 stream_setup_databases(CopyDataSpec *copySpecs, StreamSpecs *streamSpecs)
 {
 	ReplicationSlot *slot = &(streamSpecs->slot);
+
+	if (stream_uses_raw_spool(streamSpecs) && streamSpecs->walWorkers > 1 &&
+		!copySpecs->sourceSnapshot.exportedCreateSlotSnapshot)
+	{
+		return stream_check_retained_sentinel(streamSpecs->sourceDB) &&
+			   stream_check_retained_origins(copySpecs, streamSpecs);
+	}
 
 	if (!stream_create_sentinel(copySpecs, slot->lsn, InvalidXLogRecPtr))
 	{
@@ -2784,6 +2839,9 @@ stream_cleanup_databases(CopyDataSpec *copySpecs, char *slotName, char *origin)
 	PGSQL dst = { 0 };
 	DatabaseCatalog *sourceDB = &(copySpecs->catalogs.source);
 	ReplicationSlot slot = { 0 };
+	char highTraffic[WAL_HIGH_TRAFFIC_TABLES_BUFSIZE] = { 0 };
+	int workers = 0;
+	bool found = false;
 
 	/* a failed read must not pass for a catalog without a slot row */
 	if (sourceDB->db != NULL &&
@@ -2792,6 +2850,22 @@ stream_cleanup_databases(CopyDataSpec *copySpecs, char *slotName, char *origin)
 		log_error("Failed to read the replication slot from catalog \"%s\", "
 				  "nothing was cleaned up",
 				  sourceDB->dbfile);
+		return false;
+	}
+
+	if (sourceDB->db != NULL &&
+		!catalog_read_wal_worker_setup(sourceDB, &workers, highTraffic,
+									   sizeof(highTraffic), &found))
+	{
+		return false;
+	}
+
+	bool performance = found && streq(highTraffic, FOLLOW_MODE_PERFORMANCE_TAG);
+	bool sweep = !found && IS_EMPTY_STRING_BUFFER(slot.slotName);
+	if (performance && (workers < 1 || workers > MAX_WAL_WORKERS))
+	{
+		log_error("Invalid worker count %d in performance catalog \"%s\"",
+				  workers, sourceDB->dbfile);
 		return false;
 	}
 
@@ -2834,25 +2908,10 @@ stream_cleanup_databases(CopyDataSpec *copySpecs, char *slotName, char *origin)
 	}
 
 	/*
-	 * WAL worker objects go by the names the catalog lists. A catalog without
-	 * a slot row lost track of them, so they go by name pattern. A one-worker
-	 * run has none.
+	 * Only SQLite workers own per-worker slots and per-table publications.
+	 * A lost legacy catalog falls back to the name pattern.
 	 */
-	char highTraffic[WAL_HIGH_TRAFFIC_TABLES_BUFSIZE] = { 0 };
-	int workers = 0;
-	bool found = false;
-
-	if (sourceDB->db != NULL &&
-		!catalog_read_wal_worker_setup(sourceDB, &workers, highTraffic,
-									   sizeof(highTraffic), &found))
-	{
-		/* errors have already been logged */
-		return false;
-	}
-
-	bool sweep = !found && IS_EMPTY_STRING_BUFFER(slot.slotName);
-
-	if ((found || sweep) &&
+	if (!performance && (found || sweep) &&
 		!stream_cleanup_wal_workers(&src, sourceDB, slotName,
 									found ? workers : 0))
 	{
@@ -3040,20 +3099,7 @@ stream_create_sentinel(CopyDataSpec *copySpecs,
 		}
 	}
 
-	if (copySpecs->resume)
-	{
-		CopyDBSentinel sentinel = { 0 };
-
-		if (!sentinel_get(sourceDB, &sentinel))
-		{
-			log_error("Could not read a valid sentinel in catalog \"%s\"; "
-					  "retained replication slots require their recovery state",
-					  sourceDB->dbfile);
-			return false;
-		}
-	}
-
-	return true;
+	return !copySpecs->resume || stream_check_retained_sentinel(sourceDB);
 }
 
 

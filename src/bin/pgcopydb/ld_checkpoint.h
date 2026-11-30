@@ -7,6 +7,8 @@ typedef struct FollowCheckpoint
 {
 	uint64_t lowWaterMark;
 	uint64_t required[MAX_WAL_WORKERS];
+	uint64_t finishWatermark;
+	uint64_t finishConfirm;
 } FollowCheckpoint;
 
 typedef struct FollowCheckpointCursor
@@ -35,6 +37,11 @@ bool follow_checkpoint_start(FollowCheckpoint *checkpoint,
 							 workerCount);
 bool follow_checkpoint_open(FollowCheckpointCursor *cursor, const char *dirname,
 							uint64_t storedW);
+bool follow_checkpoint_open_before(FollowCheckpointCursor *cursor, const char *dirname,
+								   uint64_t storedW, uint64_t readBeforeSeq);
+bool follow_checkpoint_resume_gap(const char *dirname, uint64_t storedW,
+								  const FollowCheckpoint *checkpoint,
+								  uint64_t readBeforeSeq);
 
 /* On failure the checkpoint is unchanged and the cursor must be reopened. */
 bool follow_checkpoint_walk(FollowCheckpointCursor *cursor, FollowCheckpoint *checkpoint,

@@ -975,6 +975,11 @@ cli_stream_catchup(int argc, char **argv)
 		exit(EXIT_CODE_INTERNAL_ERROR);
 	}
 
+	if (!follow_check_setup(&copySpecs, &streamDBoptions, false))
+	{
+		exit(EXIT_CODE_BAD_STATE);
+	}
+
 	/*
 	 * Refrain from logging SQL statements in the apply module, because they
 	 * contain user data. That said, when --trace has been used, bypass that
@@ -1009,12 +1014,6 @@ cli_stream_catchup(int argc, char **argv)
 							? streamDBoptions.maxReplayDBSize
 							: (1ULL << 30);
 	specs.followMode = copySpecs.followMode;
-
-	if (!copydb_check_cdc_layout(&specs))
-	{
-		/* errors have already been logged */
-		exit(EXIT_CODE_BAD_STATE);
-	}
 
 	/*
 	 * First, we need to know enough about the source database system to be
@@ -1080,6 +1079,11 @@ cli_stream_replay(int argc, char **argv)
 		exit(EXIT_CODE_INTERNAL_ERROR);
 	}
 
+	if (!follow_check_setup(&copySpecs, &streamDBoptions, false))
+	{
+		exit(EXIT_CODE_BAD_STATE);
+	}
+
 	/*
 	 * Refrain from logging SQL statements in the apply module, because they
 	 * contain user data. That said, when --trace has been used, bypass that
@@ -1118,12 +1122,6 @@ cli_stream_replay(int argc, char **argv)
 	strlcpy(specs.coordHost, streamDBoptions.host, sizeof(specs.coordHost));
 	specs.coordPort = streamDBoptions.port;
 	specs.followMode = copySpecs.followMode;
-
-	if (!copydb_check_cdc_layout(&specs))
-	{
-		/* errors have already been logged */
-		exit(EXIT_CODE_BAD_STATE);
-	}
 
 	/*
 	 * Before starting the receive, transform, and apply sub-processes, we need
@@ -1510,6 +1508,11 @@ cli_stream_apply(int argc, char **argv)
 		copySpecs.connStrings.target_pguri == NULL ||
 		streq(copySpecs.connStrings.target_pguri, "-");
 
+	if (!stdoutMode && !follow_check_setup(&copySpecs, &streamDBoptions, false))
+	{
+		exit(EXIT_CODE_BAD_STATE);
+	}
+
 	StreamSpecs specs = { 0 };
 
 	if (!stream_init_specs(&specs,
@@ -1542,13 +1545,6 @@ cli_stream_apply(int argc, char **argv)
 	{
 		/* errors have already been logged */
 		exit(EXIT_CODE_INTERNAL_ERROR);
-	}
-
-	/* before the opens below, which can create files in the work directory */
-	if (!stdoutMode && !copydb_check_cdc_layout(&specs))
-	{
-		/* errors have already been logged */
-		exit(EXIT_CODE_BAD_STATE);
 	}
 
 	/* a performance work directory holds the spool, and no SQLite file to open */
@@ -1749,6 +1745,11 @@ stream_start_in_mode(LogicalStreamMode mode)
 		exit(EXIT_CODE_INTERNAL_ERROR);
 	}
 
+	if (!follow_check_setup(&copySpecs, &streamDBoptions, false))
+	{
+		exit(EXIT_CODE_BAD_STATE);
+	}
+
 	/*
 	 * Refrain from logging SQL statements in the apply module, because they
 	 * contain user data. That said, when --trace has been used, bypass that
@@ -1783,12 +1784,6 @@ stream_start_in_mode(LogicalStreamMode mode)
 							? streamDBoptions.maxReplayDBSize
 							: (1ULL << 30);
 	specs.followMode = copySpecs.followMode;
-
-	if (!copydb_check_cdc_layout(&specs))
-	{
-		/* errors have already been logged */
-		exit(EXIT_CODE_BAD_STATE);
-	}
 
 	switch (specs.mode)
 	{

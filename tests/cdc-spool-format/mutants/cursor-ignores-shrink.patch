@@ -3,7 +3,7 @@ Apply from the repository root with git apply, and never commit it applied.
 
 --- a/src/bin/pgcopydb/ld_spool.c
 +++ b/src/bin/pgcopydb/ld_spool.c
-@@ -742,16 +742,6 @@
+@@ -889,16 +889,6 @@
  	if (!read_file(cursor->filename, &bytes, &fileSize))
  	{
  		/* errors have already been logged */
@@ -19,4 +19,4 @@ Apply from the repository root with git apply, and never commit it applied.
 -		free(bytes);
  		return false;
  	}
- 
+ 	if (bounded && (uint64_t) fileSize < cursor->readBefore)

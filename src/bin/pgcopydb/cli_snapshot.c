@@ -336,6 +336,10 @@ cli_create_snapshot(int argc, char **argv)
 	if (createSNoptions.follow)
 	{
 		StreamSpecs streamSpecs = { 0 };
+		if (!follow_check_setup(&copySpecs, &createSNoptions, false))
+		{
+			exit(EXIT_CODE_BAD_STATE);
+		}
 
 		bool logSQL = log_get_level() <= LOG_TRACE;
 
@@ -364,12 +368,6 @@ cli_create_snapshot(int argc, char **argv)
 									  ? createSNoptions.maxReplayDBSize
 									  : (1ULL << 30);
 		streamSpecs.followMode = copySpecs.followMode;
-
-		if (!copydb_check_cdc_layout(&streamSpecs))
-		{
-			/* errors have already been logged */
-			exit(EXIT_CODE_BAD_STATE);
-		}
 
 		/*
 		 * Make sure to register our setup here, as usually the command

@@ -3,12 +3,12 @@ Apply from the repository root with git apply, and never commit it applied.
 
 --- a/src/bin/pgcopydb/ld_spool.c
 +++ b/src/bin/pgcopydb/ld_spool.c
-@@ -2356,7 +2356,7 @@
- 
- 	/* on disk before last goes, or a crash could leave it directly before the last */
- 	if (start->leftover > 0 &&
--		(!unlink_file(leftover) || !spool_sync_directory(dirname)))
-+		(!(unlink_file(leftover) || true) || !spool_sync_directory(dirname)))
+@@ -3005,7 +3005,7 @@
+ 		(!spool_sync_directory(dirname) ||
+ 		 (start->leftoverAssignment[0] != '\0' &&
+ 		  (!unlink_file(start->leftoverAssignment) || !spool_sync_directory(dirname))) ||
+-		 !unlink_file(leftover) || !spool_sync_directory(dirname)))
++		 !(unlink_file(leftover) || true) || !spool_sync_directory(dirname)))
  	{
  		return false;
  	}

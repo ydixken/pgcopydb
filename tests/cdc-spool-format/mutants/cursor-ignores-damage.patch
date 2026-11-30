@@ -3,17 +3,12 @@ Apply from the repository root with git apply, and never commit it applied.
 
 --- a/src/bin/pgcopydb/ld_spool.c
 +++ b/src/bin/pgcopydb/ld_spool.c
-@@ -799,13 +799,6 @@
- 	cursor->size = offset;
- 	cursor->tail = (uint64_t) fileSize - offset;
+@@ -955,7 +955,7 @@
+ 	cursor->tail = end - offset;
  	spool_relation_pending(cursor);
--
--	if (status == SPOOL_FRAME_BAD)
--	{
--		log_error("Spool file \"%s\" holds no valid relation log record "
--				  "at offset %" PRIu64, cursor->filename, offset);
--		return false;
--	}
  
- 	return kept;
- }
+-	if (status == SPOOL_FRAME_BAD || (bounded && status == SPOOL_FRAME_SHORT))
++	if (bounded && status == SPOOL_FRAME_SHORT)
+ 	{
+ 		log_error("Spool file \"%s\" holds no valid relation log record "
+ 				  "at offset %" PRIu64, cursor->filename, offset);

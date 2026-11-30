@@ -1,0 +1,16 @@
+# check: rebuild keeps only the keys of uncommitted assignments
+--- a/src/bin/pgcopydb/ld_dispatch.c
++++ b/src/bin/pgcopydb/ld_dispatch.c
+@@ -156,11 +156,11 @@
+ bool
+ dispatch_map_replay(DispatchMap *map, const SpoolIndexRecord *txn,
+ 					unsigned int worker, const DispatchKeys *keys,
+ 					uint64_t watermark, uint64_t progress)
+ {
+-	return txn->endLSN <= watermark || txn->endLSN <= progress ||
++	return txn->endLSN <= watermark ||
+ 		   dispatch_map_add(map, txn, worker, keys);
+ }
+ 
+ 
+ void

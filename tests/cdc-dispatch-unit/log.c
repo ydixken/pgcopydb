@@ -8,13 +8,15 @@
 #include "env_utils.h"
 #include "file_utils.h"
 #include "ld_dispatch.h"
+#include "ld_facts.h"
 #include "ld_pgoutput.h"
+#include "ld_stream.h"
 
 #define LOG_FIRST_SEGMENT "0000000000000001.asg"
 
 typedef enum FixtureKind
 {
-	FIXTURE_KEYED, FIXTURE_CONFLICT, FIXTURE_BARRIERS
+	FIXTURE_KEYED, FIXTURE_CONFLICT, FIXTURE_BARRIERS, FIXTURE_DEFINITION
 } FixtureKind;
 
 
@@ -46,6 +48,10 @@ spool_fixture(const char *dirname, unsigned int count, FixtureKind fixture)
 		"w\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0"
 		"R\0\0\0\7" "dispatch_log\0" "fixture\0" "d\0\1\1"
 												 "id\0\0\0\0\31\377\377\377\377";
+	char other[] =
+		"w\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0"
+		"R\0\0\0\10" "dispatch_log\0" "other\0" "d\0\1\1"
+												"id\0\0\0\0\31\377\377\377\377";
 
 	for (unsigned int seq = 1; seq <= count; seq++)
 	{
@@ -54,8 +60,10 @@ spool_fixture(const char *dirname, unsigned int count, FixtureKind fixture)
 			'w', [25] = 'B', [32] = (end - 1) >> 8, [33] = end - 1,
 			[44] = seq >> 8, [45] = seq
 		};
+		bool insert = fixture == FIXTURE_BARRIERS || fixture == FIXTURE_DEFINITION ||
+					  seq <= 2;
 		char change[] = {
-			'w', [25] = fixture == FIXTURE_BARRIERS || seq <= 2 ? 'I' : 'U', 0, 0, 0, 7,
+			'w', [25] = insert ? 'I' : 'U', 0, 0, 0, 7,
 			'N', 0, 1, 't', 0, 0, 0, 1, seq == 2 ? 'b' : 'a'
 		};
 		char truncate[35] = { 'w', [25] = 'T', [29] = 1, [34] = 7 };
@@ -64,14 +72,23 @@ spool_fixture(const char *dirname, unsigned int count, FixtureKind fixture)
 			[33] = (end - 1) >> 8, [34] = end - 1, [41] = end >> 8, [42] = end
 		};
 		bool barrier = fixture == FIXTURE_BARRIERS && (seq == 4 || seq == 5);
+		bool changed = fixture == FIXTURE_DEFINITION && seq == 2;
+		if (changed)
+		{
+			relation[SPOOL_XLOGDATA_HEADER_SIZE + 5 + sizeof("dispatch_log") +
+					 sizeof("fixture")] = 'f';
+			change[SPOOL_XLOGDATA_HEADER_SIZE + sizeof(uint32_t)] = 8;
+		}
 		if (fixture == FIXTURE_BARRIERS && (seq == 3 || seq == 6))
 		{
 			change[sizeof(change) - 1] = 'c';
 		}
 
 		check(spool_writer_message(&spool, begin, sizeof(begin)) &&
-			  (seq != 1 || spool_writer_message(&spool, relation, sizeof(relation) -
-												1)) &&
+			  ((seq != 1 && !changed) || spool_writer_message(&spool, relation,
+															  sizeof(relation) -
+															  1)) &&
+			  (!changed || spool_writer_message(&spool, other, sizeof(other) - 1)) &&
 			  spool_writer_message(&spool, barrier ? truncate : change,
 								   barrier ? sizeof(truncate) : sizeof(change)),
 			  "write fixture WAL");
@@ -311,6 +328,8 @@ test_recovery(PGSQL *target)
 			{ .worker = 1, .endLSN = end_lsn(1) }
 		}
 	};
+	check(facts_store(&catalog, 7, 0, FACT_KEYED, first.endLSN),
+		  "record the relation facts established by the recovered prefix");
 	size_t prefix = spool_assignment_encode(&first, bytes);
 	size_t tail = spool_assignment_encode(&last, bytes + prefix);
 	check(prefix > 0 && tail > 0, "encode the immutable recovery fixture");
@@ -572,6 +591,10 @@ wait_for_assignment(FollowShared *shared, uint64_t seq)
 		{
 			return true;
 		}
+		if (shared_load(&shared->stop) != 0)
+		{
+			return false;
+		}
 		pg_usleep(10000L);
 	}
 	return false;
@@ -587,6 +610,333 @@ barrier_read(FollowShared *shared, DispatchLogReader *reader, uint64_t seq)
 				  record.seq == seq && record.endLSN == end_lsn(seq) && record.worker < 3,
 				  "read the next published barrier fixture assignment");
 	return record;
+}
+
+
+static void
+run_until_assignment(const DispatchRunOptions *options, uint64_t seq, const char *what)
+{
+	FollowShared *shared = options->shared;
+	shared_store(&shared->assignedSeq, 0);
+	shared_store(&shared->stop, 0);
+	pid_t observer = fork();
+	check(observer >= 0, "start assignment observer");
+	if (observer == 0)
+	{
+		bool published = wait_for_assignment(shared, seq);
+		shared_store(&shared->stop, 1);
+		_exit(published ? 0 : 1);
+	}
+
+	bool ok = dispatch_run(options);
+	shared_store(&shared->stop, 1);
+	int status = 0;
+	check(waitpid(observer, &status, 0) == observer && WIFEXITED(status),
+		  "assignment observer exited cleanly");
+	check(ok && WEXITSTATUS(status) == 0, what);
+}
+
+
+static size_t
+encode_assignments(const SpoolAssignmentRecord *records, size_t count, char *bytes)
+{
+	size_t size = 0;
+	for (size_t i = 0; i < count; i++)
+	{
+		size_t width = spool_assignment_encode(&records[i], bytes + size);
+		check(width > 0, "encode fixture assignments");
+		size += width;
+	}
+	return size;
+}
+
+
+static void
+test_rebuild_pending(PGSQL *target)
+{
+	char dirname[] = "/tmp/dispatch-rebuild-XXXXXX";
+	DatabaseCatalog catalog = { 0 };
+	DispatchRunOptions options = open_fixture(dirname, &catalog, target, 3,
+											  FIXTURE_CONFLICT);
+	FollowShared *shared = options.shared;
+	char path[MAXPGPATH];
+	sformat(path, sizeof(path), "%s/%s", dirname, LOG_FIRST_SEGMENT);
+	SpoolAssignmentRecord records[] = {
+		{ .seq = 1, .endLSN = end_lsn(1), .worker = 0 },
+		{
+			.seq = 2, .endLSN = end_lsn(2), .worker = 1, .waitCount = 1,
+			.waits = {
+				{ .worker = 0, .endLSN = end_lsn(1) }
+			}
+		}
+	};
+	char bytes[lengthof(records) * SPOOL_ASSIGNMENT_RECORD_MAX];
+	size_t size = encode_assignments(records, lengthof(records), bytes);
+	check(write_file(bytes, size, path) &&
+		  facts_store(&catalog, 7, 0, FACT_KEYED, end_lsn(1)) &&
+		  shared_publish(&shared->workers[0], end_lsn(1)), "set the recovery prefix");
+	shared_store(&shared->durableSeq, 3);
+	run_until_assignment(&options, 3,
+						 "new work can be assigned while recovered normal work is pending");
+
+	char *contents = NULL;
+	long length = 0;
+	check(read_file(path, &contents, &length) && length > size &&
+		  memcmp(contents, bytes, size) == 0,
+		  "rebuild keeps the recorded worker and waits");
+	free(contents);
+
+	DispatchLogReader reader = { 0 };
+	check(dispatch_log_open(&reader, dirname, 1), "read the rebuilt assignment log");
+	(void) barrier_read(shared, &reader, 1);
+	(void) barrier_read(shared, &reader, 2);
+	SpoolAssignmentRecord next = barrier_read(shared, &reader, 3);
+	check(next.worker == 1 && next.waitCount == 0 && !next.barrier,
+		  "new work follows the pending writer and skips the committed peer wait");
+	dispatch_log_close(&reader);
+	close_fixture(&options);
+}
+
+
+static void
+test_rebuild_cuts(PGSQL *target)
+{
+	char dirname[] = "/tmp/dispatch-rebuild-cuts-XXXXXX";
+	DatabaseCatalog catalog = { 0 };
+	DispatchRunOptions options = open_fixture(dirname, &catalog, target, 4,
+											  FIXTURE_CONFLICT);
+	shared_store(&options.shared->durableSeq, 4);
+	run_until_assignment(&options, 4, "dispatch the entire conflict fixture");
+
+	char path[MAXPGPATH];
+	char *expected = NULL;
+	long expectedSize = 0;
+	sformat(path, sizeof(path), "%s/%s", dirname, LOG_FIRST_SEGMENT);
+	check(read_file(path, &expected, &expectedSize),
+		  "read the uninterrupted assignment log");
+	size_t prefixSize = 0;
+	for (uint64_t cut = 1; cut <= 4; cut++)
+	{
+		SpoolAssignmentRecord record = { 0 };
+		size_t width = 0;
+		check(spool_assignment_decode(expected + prefixSize, expectedSize - prefixSize,
+									  &record, &width) == SPOOL_FRAME_OK &&
+			  record.seq == cut && width > 0, "find the next cut in the assignment log");
+		prefixSize += width;
+		check(write_file(expected, prefixSize, path), "cut the assignment log");
+		run_until_assignment(&options, 4, "finish dispatch from each recorded prefix");
+
+		char *actual = NULL;
+		long actualSize = 0;
+		check(read_file(path, &actual, &actualSize) && actualSize == expectedSize &&
+			  memcmp(actual, expected, actualSize) == 0,
+			  "rebuild matches uninterrupted assignments at every record cut");
+		free(actual);
+	}
+	free(expected);
+	close_fixture(&options);
+}
+
+
+static void
+test_rebuild_wait_refusal(PGSQL *target)
+{
+	char dirname[] = "/tmp/dispatch-rebuild-wait-XXXXXX";
+	DatabaseCatalog catalog = { 0 };
+	DispatchRunOptions options = open_fixture(dirname, &catalog, target, 3,
+											  FIXTURE_KEYED);
+
+	/* The third assignment could omit its wait while the first was committed. */
+	SpoolAssignmentRecord records[] = {
+		{ .seq = 1, .endLSN = end_lsn(1) },
+		{ .seq = 2, .endLSN = end_lsn(2) },
+		{ .seq = 3, .endLSN = end_lsn(3), .worker = 1 }
+	};
+	char bytes[lengthof(records) * SPOOL_ASSIGNMENT_RECORD_MAX + 1];
+	size_t size = encode_assignments(records, lengthof(records), bytes);
+	bytes[size++] = 'A';
+	char path[MAXPGPATH];
+	sformat(path, sizeof(path), "%s/%s", dirname, LOG_FIRST_SEGMENT);
+	check(write_file(bytes, size, path) &&
+		  facts_store(&catalog, 7, 0, FACT_KEYED, end_lsn(1)),
+		  "prepare a recovery prefix with a torn tail");
+	IndexSync sync = { .options = &options };
+	options.sync = index_sync;
+	options.syncContext = &sync;
+	shared_store(&options.shared->stop, 1);
+	shared_store(&options.shared->durableSeq, 3);
+	check(!dispatch_run(&options) && sync.files == 0 &&
+		  shared_load(&options.shared->assignedSeq) == 0,
+		  "rebuild refuses a missing wait after an origin rolls back");
+	char *actual = NULL;
+	long actualSize = 0;
+	check(read_file(path, &actual, &actualSize) && actualSize == size &&
+		  memcmp(actual, bytes, size) == 0,
+		  "rebuild refuses an unsafe assignment before repairing the torn tail");
+	free(actual);
+	close_fixture(&options);
+}
+
+
+static void
+test_rebuild_definition(PGSQL *target)
+{
+	char dirname[] = "/tmp/dispatch-rebuild-definition-XXXXXX";
+	DatabaseCatalog catalog = { 0 };
+	DispatchRunOptions options = open_fixture(dirname, &catalog, target, 3,
+											  FIXTURE_DEFINITION);
+	FollowShared *shared = options.shared;
+	shared_store(&shared->durableSeq, 2);
+	run_until_assignment(&options, 2, "establish the original relation definition");
+	shared_store(&shared->lowWaterMark, end_lsn(2));
+	shared_store(&shared->durableSeq, 3);
+	run_until_assignment(&options, 3, "dispatch fresh DML after the definition change");
+
+	DispatchLogReader reader = { 0 };
+	check(dispatch_log_open(&reader, dirname, 1),
+		  "read the definition fixture assignments");
+	SpoolAssignmentRecord first = barrier_read(shared, &reader, 1);
+	SpoolAssignmentRecord other = barrier_read(shared, &reader, 2);
+	SpoolAssignmentRecord next = barrier_read(shared, &reader, 3);
+	check(!first.barrier && !other.barrier && next.barrier,
+		  "rebuild recognizes a definition change before the first fresh DML");
+	dispatch_log_close(&reader);
+	close_fixture(&options);
+}
+
+
+static void
+observe_rebuilt_barrier(const DispatchRunOptions *options, bool committed)
+{
+	FollowShared *shared = options->shared;
+	DispatchLogReader reader = { 0 };
+	barrier_check(shared, wait_for_assignment(shared, 5) &&
+				  dispatch_log_open(&reader, options->dirname, 1),
+				  "publish the last barrier in the rebuilt run");
+	for (uint64_t seq = 1; seq <= 4; seq++)
+	{
+		(void) barrier_read(shared, &reader, seq);
+	}
+	SpoolAssignmentRecord barrier = barrier_read(shared, &reader, 5);
+	barrier_check(shared, barrier.barrier && barrier.worker == 2,
+				  "rebuild keeps consecutive barriers on the recorded worker");
+
+	if (!committed)
+	{
+		FollowWorkerProgress *worker = &shared->workers[2];
+		barrier_check(shared, shared_publish(worker, end_lsn(4)),
+					  "finish only the first barrier in the recovered run");
+		for (int attempt = 0; attempt < 30; attempt++)
+		{
+			barrier_check(shared, shared_load(&shared->assignedSeq) == 5,
+						  "rebuild blocks normal work behind the pending barrier");
+			pg_usleep(10000L);
+		}
+		barrier_check(shared, shared_publish(worker, barrier.endLSN),
+					  "finish the last barrier in the recovered run");
+	}
+	barrier_check(shared, wait_for_assignment(shared, 6),
+				  "rebuild assigns normal work once the last barrier committed");
+	SpoolAssignmentRecord next = barrier_read(shared, &reader, 6);
+	barrier_check(shared, !next.barrier && next.worker == 0 && next.waitCount == 0,
+				  "rebuild dispatches normal work with an empty map after the barrier");
+	dispatch_log_close(&reader);
+	shared_store(&shared->stop, 1);
+}
+
+
+static void
+test_rebuild_barrier(PGSQL *target, uint64_t cut, bool committed)
+{
+	char dirname[] = "/tmp/dispatch-rebuild-barrier-XXXXXX";
+	DatabaseCatalog catalog = { 0 };
+	DispatchRunOptions options = open_fixture(dirname, &catalog, target, 6,
+											  FIXTURE_BARRIERS);
+	options.workerCount = 3;
+	SpoolAssignmentRecord records[5] = { 0 };
+	for (uint64_t seq = 1; seq <= lengthof(records); seq++)
+	{
+		records[seq - 1] = (SpoolAssignmentRecord) {
+			.seq = seq, .endLSN = end_lsn(seq), .worker = Min(seq - 1, 2), .barrier =
+				seq >= 4
+		};
+		if (seq >= 4)
+		{
+			records[seq - 1].waitCount = 2;
+			records[seq - 1].waits[0] = (SpoolAssignmentWait) {
+				.endLSN = end_lsn(1)
+			};
+			records[seq - 1].waits[1] =
+				(SpoolAssignmentWait) {
+				.worker = 1, .endLSN = end_lsn(2)
+			};
+		}
+	}
+	char bytes[lengthof(records) * SPOOL_ASSIGNMENT_RECORD_MAX];
+	size_t size = encode_assignments(records, cut, bytes);
+	char path[MAXPGPATH];
+	sformat(path, sizeof(path), "%s/%s", dirname, LOG_FIRST_SEGMENT);
+	check(write_file(bytes, size, path) &&
+		  facts_store(&catalog, 7, 0, FACT_KEYED, end_lsn(1)), "set the barrier prefix");
+	FollowShared *shared = options.shared;
+	check(shared_publish(&shared->workers[0], end_lsn(1)) &&
+		  shared_publish(&shared->workers[1], end_lsn(2)) &&
+		  shared_publish(&shared->workers[2], end_lsn(committed ? 5 : cut - 1)),
+		  "set the origins at the selected point in the barrier run");
+	shared_store(&shared->lowWaterMark, end_lsn(3));
+	shared_store(&shared->durableSeq, 6);
+
+	pid_t observer = fork();
+	check(observer >= 0, "start rebuilt barrier observer");
+	if (observer == 0)
+	{
+		observe_rebuilt_barrier(&options, committed);
+		_exit(0);
+	}
+	bool ok = dispatch_run(&options);
+	shared_store(&shared->stop, 1);
+	int status = 0;
+	check(waitpid(observer, &status, 0) == observer && WIFEXITED(status) &&
+		  WEXITSTATUS(status) == 0, "rebuilt barrier observer exited cleanly");
+	check(ok, "dispatch from the rebuilt barrier prefix");
+	close_fixture(&options);
+}
+
+
+static void
+test_rebuild_mode(void)
+{
+	char dirname[] = "/tmp/dispatch-rebuild-mode-XXXXXX";
+	check(mkdtemp(dirname) != NULL, "create mode fixture directory");
+	DatabaseCatalog catalog = { .type = DATABASE_CATALOG_TYPE_SOURCE };
+	sformat(catalog.dbfile, sizeof(catalog.dbfile), "%s/source.db", dirname);
+	check(catalog_init(&catalog) &&
+		  catalog_write_wal_workers(&catalog, 2, "performance", NULL, 0),
+		  "store a performance setup with two WAL workers");
+	StreamSpecs specs = {
+		.sourceDB = &catalog, .walWorkers = 2, .slot.plugin = STREAM_PLUGIN_PGOUTPUT,
+		.followMode = FOLLOW_MODE_PERFORMANCE
+	};
+	check(copydb_check_cdc_layout(&specs), "performance accepts a matching layout tag");
+	FILE *errors = tmpfile();
+	check(errors != NULL, "capture the resume refusal");
+	log_set_fp(errors);
+	specs.followMode = FOLLOW_MODE_SQLITE;
+	bool accepted = copydb_check_cdc_layout(&specs);
+	log_set_fp(NULL);
+	rewind(errors);
+	char line[1024];
+	bool prefix = false;
+	while (!prefix && fgets(line, sizeof(line), errors) != NULL)
+	{
+		prefix = strstr(line, "Refusing the work directory: it was started with "
+							  "--follow-mode performance") != NULL;
+	}
+	check(fclose(errors) == 0 && !accepted && prefix,
+		  "sqlite refuses a performance directory with two WAL workers");
+	check(catalog_close(&catalog), "close the mode fixture catalog");
+	(void) semaphore_finish(&catalog.sema);
+	check(rmtree(dirname, true), "remove the mode fixture directory");
 }
 
 
@@ -694,7 +1044,8 @@ main(int argc, char **argv)
 		  pgsql_init(&target, uri, PGSQL_CONN_TARGET) && pgsql_begin(&target) &&
 		  pgsql_execute(&target, "create schema dispatch_log") &&
 		  pgsql_execute(&target,
-						"create table dispatch_log.fixture (id text primary key)"),
+						"create table dispatch_log.fixture (id text primary key)") &&
+		  pgsql_execute(&target, "create table dispatch_log.other (id text primary key)"),
 		  "create the keyed target fixture");
 
 	test_batches(&target, false);
@@ -706,6 +1057,14 @@ main(int argc, char **argv)
 	test_index(&target, INDEX_WATERMARK);
 	test_index(&target, INDEX_CUT);
 	test_barriers(&target);
+	test_rebuild_pending(&target);
+	test_rebuild_cuts(&target);
+	test_rebuild_wait_refusal(&target);
+	test_rebuild_definition(&target);
+	test_rebuild_barrier(&target, 5, false);
+	test_rebuild_barrier(&target, 4, false);
+	test_rebuild_barrier(&target, 5, true);
+	test_rebuild_mode();
 	check(pgsql_rollback(&target), "roll back the dispatcher target fixtures");
 	free(uri);
 	puts("PASS: log");

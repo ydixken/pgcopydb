@@ -15,7 +15,7 @@ for obj in *.o; do
     test "${obj}" = main.o || objs+=("${obj}")
 done
 
-names=(dispatch facts keys map assign log worker worker-integration w terminal supervisor-integration)
+names=(dispatch facts keys map assign log worker worker-integration w terminal supervisor-integration topology)
 if ! grep -Fq '"Follow mode is now done, %u WAL workers reached endpos ' follow.c; then
     echo 'FAIL: single-slot follow preserves the WAL worker done prefix'
     exit 1

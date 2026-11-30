@@ -556,6 +556,25 @@ checkpoint_decode(sqlite3_stmt *row, unsigned int workerCount,
 		}
 	}
 
+	if (sqlite3_column_type(row, 3) != SQLITE_NULL)
+	{
+		uint64_t gap[2];
+		int type = sqlite3_column_type(row, 3);
+		const void *bytes = sqlite3_column_blob(row, 3);
+		if (!hasProof || type != SQLITE_BLOB ||
+			sqlite3_column_bytes(row, 3) != sizeof(gap) || bytes == NULL)
+		{
+			return false;
+		}
+		memcpy(gap, bytes, sizeof(gap)); /* IGNORE-BANNED, checked above */
+		value.finishWatermark = pg_ntoh64(gap[0]);
+		value.finishConfirm = pg_ntoh64(gap[1]);
+		if (value.finishWatermark == 0 || value.finishConfirm <= value.finishWatermark)
+		{
+			return false;
+		}
+	}
+
 	if (!follow_checkpoint_valid(&value, workerCount))
 	{
 		return false;
@@ -577,34 +596,41 @@ checkpoint_read(DatabaseCatalog *catalog, unsigned int workerCount,
 		return false;
 	}
 	const char *sql =
-		"select replay_lsn, endpos, required_origins from sentinel where id = 1";
+		"select replay_lsn, endpos, required_origins, finish_gap from sentinel where id = 1";
 	if (sqlite3_db_readonly(db, "main") == 1)
 	{
 		SQLiteQuery schema = { 0 };
-		if (!catalog_sql_prepare(db, "select 1 from pragma_table_info('sentinel') "
-									 "where name = 'required_origins' collate nocase",
+		if (!catalog_sql_prepare(db, "select count(*) from pragma_table_info('sentinel') "
+									 "where name collate nocase in ('required_origins','finish_gap')",
 								 &schema))
 		{
 			return false;
 		}
 		int rc = catalog_sql_step(&schema);
-		if (rc != SQLITE_ROW && rc != SQLITE_DONE)
+		if (rc != SQLITE_ROW)
 		{
 			log_error("Failed to read the sentinel schema in \"%s\": %s",
 					  catalog->dbfile, sqlite3_errmsg(db));
 			(void) catalog_sql_finalize(&schema);
 			return false;
 		}
+		int columns = sqlite3_column_int(schema.ppStmt, 0);
 		if (!catalog_sql_finalize(&schema))
 		{
 			return false;
 		}
-		if (rc == SQLITE_DONE)
+		if (columns == 0)
 		{
 			/* A concurrent upgrade must not hide a newly written proof during bootstrap. */
-			sql = "select replay_lsn, endpos, null from sentinel where id = 1 "
+			sql = "select replay_lsn, endpos, null, null from sentinel where id = 1 "
 				  "and not exists(select 1 from pragma_table_info('sentinel') "
-				  "where name = 'required_origins' collate nocase)";
+				  "where name collate nocase in ('required_origins','finish_gap'))";
+		}
+		else if (columns == 1)
+		{
+			sql = "select replay_lsn, endpos, required_origins, null from sentinel "
+				  "where id = 1 and not exists(select 1 from pragma_table_info('sentinel') "
+				  "where name = 'finish_gap' collate nocase)";
 		}
 	}
 	if (!catalog_sql_prepare(db, sql, &query))
@@ -745,6 +771,92 @@ checkpoint_complete(DatabaseCatalog *catalog, bool ok, bool terminal)
 		return false;
 	}
 	return ok;
+}
+
+
+/* Persist the proved interval before a worker can move its origin into it. */
+bool
+sentinel_store_finish_gap(DatabaseCatalog *catalog, unsigned int workerCount,
+						  FollowCheckpoint *checkpoint, uint64_t confirm,
+						  uint64_t expectedEndpos, bool *ready)
+{
+	*ready = false;
+	uint64_t watermark = checkpoint->lowWaterMark;
+	if (watermark == 0 || confirm < watermark ||
+		!follow_checkpoint_valid(checkpoint, workerCount))
+	{
+		return false;
+	}
+	if (confirm == watermark ||
+		(watermark == checkpoint->finishWatermark && confirm <=
+		 checkpoint->finishConfirm))
+	{
+		*ready = true;
+		return true;
+	}
+	if (catalog->db == NULL || !semaphore_lock(&catalog->sema))
+	{
+		return false;
+	}
+	if (!catalog_begin(catalog, true))
+	{
+		(void) semaphore_unlock(&catalog->sema);
+		return false;
+	}
+
+	FollowCheckpoint stored = { 0 };
+	uint64_t endpos = 0;
+	bool ok = checkpoint_read(catalog, workerCount, &stored, &endpos) &&
+			  stored.lowWaterMark != 0 && stored.lowWaterMark <= watermark &&
+			  stored.finishConfirm == checkpoint->finishConfirm &&
+			  stored.finishWatermark == checkpoint->finishWatermark &&
+			  (watermark == stored.finishWatermark || watermark >= stored.finishConfirm);
+	for (unsigned int k = 0; ok && k < workerCount; k++)
+	{
+		ok = stored.required[k] <= checkpoint->required[k] &&
+			 (stored.lowWaterMark != watermark || stored.required[k] ==
+			  checkpoint->required[k]);
+	}
+
+	/* Cover earlier synthetic origins before replacing the only proof of their gap. */
+	bool supersede = watermark != stored.finishWatermark &&
+					 stored.lowWaterMark < stored.finishConfirm;
+	bool changed = endpos != expectedEndpos || (supersede && endpos <= watermark);
+	if (ok && !changed && supersede)
+	{
+		ok = checkpoint_write(catalog, workerCount, checkpoint);
+	}
+	SQLiteQuery query = { 0 };
+	uint64_t gap[2] = { pg_hton64(watermark), pg_hton64(confirm) };
+	if (ok && !changed)
+	{
+		ok = catalog_sql_prepare(catalog->db,
+								 "update sentinel set finish_gap = ?1 where id = 1",
+								 &query);
+		if (ok)
+		{
+			ok = sqlite3_bind_blob(query.ppStmt, 1, gap, sizeof(gap), SQLITE_STATIC) ==
+				 SQLITE_OK &&
+				 catalog_sql_step(&query) == SQLITE_DONE && sqlite3_changes(
+				catalog->db) == 1;
+			ok = catalog_sql_finalize(&query) && ok;
+		}
+	}
+	ok = checkpoint_complete(catalog, ok, false);
+	bool unlocked = semaphore_unlock(&catalog->sema);
+	if (!ok || !unlocked)
+	{
+		log_error(
+			"Could not store the single-slot finish interval before the origin move");
+		return false;
+	}
+	if (!changed)
+	{
+		checkpoint->finishWatermark = watermark;
+		checkpoint->finishConfirm = confirm;
+		*ready = true;
+	}
+	return true;
 }
 
 

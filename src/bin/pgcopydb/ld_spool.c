@@ -840,8 +840,16 @@ spool_relation_pending(SpoolRelationCursor *cursor)
 bool
 spool_relation_cursor_open(SpoolRelationCursor *cursor, const char *dirname)
 {
+	return spool_relation_cursor_open_before(cursor, dirname, UINT64_MAX);
+}
+
+
+bool
+spool_relation_cursor_open_before(SpoolRelationCursor *cursor, const char *dirname,
+								  uint64_t relationEnd)
+{
 	*cursor = (SpoolRelationCursor) {
-		0
+		.readBefore = relationEnd
 	};
 
 	initPQExpBuffer(&cursor->entries);
@@ -867,6 +875,12 @@ spool_relation_cursor_read(SpoolRelationCursor *cursor)
 {
 	char *bytes = NULL;
 	long fileSize = 0;
+	bool bounded = cursor->readBefore != UINT64_MAX;
+	if (bounded && cursor->size == cursor->readBefore)
+	{
+		spool_relation_pending(cursor);
+		return true;
+	}
 
 	/*
 	 * shortcut: reads the whole log each time; read from cursor->size once a
@@ -887,6 +901,15 @@ spool_relation_cursor_read(SpoolRelationCursor *cursor)
 		free(bytes);
 		return false;
 	}
+	if (bounded && (uint64_t) fileSize < cursor->readBefore)
+	{
+		log_error(
+			"Spool file \"%s\" ends before the validated relation log offset %" PRIu64,
+			cursor->filename, cursor->readBefore);
+		free(bytes);
+		return false;
+	}
+	uint64_t end = Min((uint64_t) fileSize, cursor->readBefore);
 
 	free(cursor->bytes);
 	cursor->bytes = bytes;
@@ -895,12 +918,11 @@ spool_relation_cursor_read(SpoolRelationCursor *cursor)
 	SpoolFrameStatus status = SPOOL_FRAME_OK;
 	bool kept = true;
 
-	while (offset < (uint64_t) fileSize)
+	while (offset < end)
 	{
 		SpoolRelationRecord record = { 0 };
 
-		status = spool_relation_decode(bytes + offset,
-									   (uint64_t) fileSize - offset, &record);
+		status = spool_relation_decode(bytes + offset, end - offset, &record);
 
 		if (status != SPOOL_FRAME_OK)
 		{
@@ -930,10 +952,10 @@ spool_relation_cursor_read(SpoolRelationCursor *cursor)
 	}
 
 	cursor->size = offset;
-	cursor->tail = (uint64_t) fileSize - offset;
+	cursor->tail = end - offset;
 	spool_relation_pending(cursor);
 
-	if (status == SPOOL_FRAME_BAD)
+	if (status == SPOOL_FRAME_BAD || (bounded && status == SPOOL_FRAME_SHORT))
 	{
 		log_error("Spool file \"%s\" holds no valid relation log record "
 				  "at offset %" PRIu64, cursor->filename, offset);
@@ -2186,7 +2208,8 @@ typedef struct SpoolRelations
  * the log up to synced, so damage before that ends the start.
  */
 static bool
-spool_relations_read(SpoolRelations *log, const char *dirname, uint64_t synced)
+spool_relations_read(SpoolRelations *log, const char *dirname, uint64_t synced,
+					 bool readOnly)
 {
 	char *bytes = NULL;
 	long size = 0;
@@ -2194,7 +2217,7 @@ spool_relations_read(SpoolRelations *log, const char *dirname, uint64_t synced)
 
 	sformat(log->path, sizeof(log->path), "%s/" SPOOL_RELATION_LOG, dirname);
 
-	log->fd = open(log->path, O_WRONLY);
+	log->fd = open(log->path, readOnly ? O_RDONLY : O_WRONLY);
 
 	if (log->fd < 0 && errno == ENOENT && synced == 0)
 	{
@@ -2265,7 +2288,7 @@ spool_tail_close(SpoolTail *tail)
 
 
 static bool
-spool_tail_read_index(SpoolTail *tail)
+spool_tail_read_index(SpoolTail *tail, bool checkOrder)
 {
 	struct stat st = { 0 };
 	char bytes[SPOOL_READER_CHUNK * SPOOL_INDEX_RECORD_SIZE];
@@ -2315,6 +2338,19 @@ spool_tail_read_index(SpoolTail *tail)
 				continue;
 			}
 
+			if (checkOrder &&
+				(record.seq != tail->header.firstSeq + tail->keep /
+				 SPOOL_INDEX_RECORD_SIZE ||
+				 record.endLSN <= Max(tail->last.endLSN, tail->header.lastEndLSN) ||
+				 record.beginOffset < Max(tail->last.endOffset, SPOOL_HEADER_SIZE) ||
+				 record.endOffset <= record.beginOffset ||
+				 record.relationLogEnd < tail->last.relationLogEnd))
+			{
+				log_error("Spool file \"%s\" has an out-of-order index record at "
+						  "offset %" PRIu64, tail->index, at + i);
+				return false;
+			}
+
 			tail->last = record;
 			tail->keep = at + i + SPOOL_INDEX_RECORD_SIZE;
 		}
@@ -2329,7 +2365,8 @@ spool_tail_read_index(SpoolTail *tail)
  * to check what an index cut would drop.
  */
 static bool
-spool_tail_read(SpoolTail *tail, const char *dirname, uint64_t seq, bool indexed)
+spool_tail_read(SpoolTail *tail, const char *dirname, uint64_t seq, bool indexed,
+				bool readOnly)
 {
 	*tail = (SpoolTail) {
 		.segment = { .fd = -1 },
@@ -2339,7 +2376,7 @@ spool_tail_read(SpoolTail *tail, const char *dirname, uint64_t seq, bool indexed
 	sformat(tail->segment.filename, MAXPGPATH, "%s/%016" PRIX64 ".seg", dirname, seq);
 	sformat(tail->index, MAXPGPATH, "%s/%016" PRIX64 ".idx", dirname, seq);
 
-	if (!spool_file_open(&tail->segment, O_RDWR | O_APPEND) ||
+	if (!spool_file_open(&tail->segment, readOnly ? O_RDONLY : O_RDWR | O_APPEND) ||
 		!spool_read_header(tail->segment.fd, tail->segment.filename,
 						   &tail->header, &tail->headed))
 	{
@@ -2351,8 +2388,8 @@ spool_tail_read(SpoolTail *tail, const char *dirname, uint64_t seq, bool indexed
 		return true;
 	}
 
-	tail->indexFd = open(tail->index, O_RDWR);
-	return spool_tail_read_index(tail);
+	tail->indexFd = open(tail->index, readOnly ? O_RDONLY : O_RDWR);
+	return spool_tail_read_index(tail, readOnly);
 }
 
 
@@ -2589,6 +2626,7 @@ spool_dropped_scan(const SpoolSegment *segment, uint64_t from, uint64_t bound,
 typedef struct SpoolStart
 {
 	uint64_t leftover;          /* the lowest segment, which cleanup left, or 0 */
+	char leftoverAssignment[MAXPGPATH];
 	SpoolTail last;
 	bool removed;
 	SpoolTail before;           /* read when last holds no indexed transaction */
@@ -2598,34 +2636,82 @@ typedef struct SpoolStart
 } SpoolStart;
 
 
+static bool
+spool_assignment_size(const char *path, off_t *size)
+{
+	struct stat st;
+	*size = -1;
+
+	if (lstat(path, &st) != 0)
+	{
+		if (errno == ENOENT)
+		{
+			return true;
+		}
+		log_error("Failed to stat assignment log \"%s\": %m", path);
+		return false;
+	}
+	if (!S_ISREG(st.st_mode))
+	{
+		log_error("Assignment log \"%s\" is not a regular file", path);
+		return false;
+	}
+	*size = st.st_size;
+	return true;
+}
+
+
 /*
  * spool_leftover_under_w refuses the lowest leftover of a cleanup pass once
  * the spool holds a W: cleanup deletes only segments whose transactions are
  * all below it, so a leftover above W is damage and not a leftover (A49).
  */
 static bool
-spool_leftover_under_w(const char *dirname, PQExpBuffer segments,
-					   uint64_t leftover, uint64_t storedW)
+spool_leftover_under_w(SpoolStart *start, const char *dirname,
+					   PQExpBuffer segments, uint64_t storedW)
 {
 	char path[MAXPGPATH];
 	char next[MAXPGPATH];
 	SpoolHeader header = { 0 };
 	bool headed = false;
-	uint64_t after = spool_lowest_above(segments, leftover);
+	uint64_t after = spool_lowest_above(segments, start->leftover);
+	off_t size;
 
-	spool_path(path, dirname, leftover, ".seg");
+	spool_path(start->leftoverAssignment, dirname, start->leftover, ".asg");
+	if (!spool_assignment_size(start->leftoverAssignment, &size))
+	{
+		return false;
+	}
+	if (size < 0)
+	{
+		start->leftoverAssignment[0] = '\0';
+		if (storedW == InvalidXLogRecPtr)
+		{
+			return true;
+		}
+	}
 
+	spool_path(path, dirname, start->leftover, ".seg");
 	if (!spool_segment_header(dirname, after, &header, &headed))
 	{
 		return false;
 	}
 
 	/* without that header, where the leftover ends is unknown */
-	if (!headed)
+	if (!headed || header.firstSeq != after)
 	{
 		log_error("Spool file \"%s\" has no valid header, and the segment "
 				  "before it has no index file",
 				  spool_path(next, dirname, after, ".seg"));
+		return false;
+	}
+
+	if (size >= 0 && (header.lastEndLSN == InvalidXLogRecPtr ||
+					  header.lastEndLSN >= storedW))
+	{
+		log_error("Assignment log \"%s\" has no index file and its segment "
+				  "does not end below the stored replay LSN %X/%X",
+				  start->leftoverAssignment, LSN_FORMAT_ARGS(storedW));
 		return false;
 	}
 
@@ -2650,7 +2736,7 @@ static bool
 spool_start_read(SpoolStart *start, const char *dirname,
 				 PQExpBuffer segments, PQExpBuffer indexes,
 				 const SpoolHeader *fresh, uint64_t confirmedFlushLSN,
-				 uint64_t storedW)
+				 uint64_t storedW, bool readOnly)
 {
 	uint64_t seq = spool_highest_below(segments, UINT64_MAX);
 	uint64_t before = spool_highest_below(segments, seq);
@@ -2699,8 +2785,8 @@ spool_start_read(SpoolStart *start, const char *dirname,
 	}
 
 	/* and leaves only segments below W, so a leftover above it is damage */
-	if (start->leftover > 0 && storedW != InvalidXLogRecPtr &&
-		!spool_leftover_under_w(dirname, segments, start->leftover, storedW))
+	if (start->leftover > 0 &&
+		!spool_leftover_under_w(start, dirname, segments, storedW))
 	{
 		return false;
 	}
@@ -2708,7 +2794,8 @@ spool_start_read(SpoolStart *start, const char *dirname,
 	start->header = *fresh;
 
 	if (seq > 0 &&
-		(!spool_tail_read(&start->last, dirname, seq, spool_listed(indexes, seq)) ||
+		(!spool_tail_read(&start->last, dirname, seq, spool_listed(indexes, seq),
+						  readOnly) ||
 		 !spool_tail_source(&start->last, fresh->systemId)))
 	{
 		return false;
@@ -2735,7 +2822,7 @@ spool_start_read(SpoolStart *start, const char *dirname,
 	if (start->removed && before > 0)
 	{
 		if (!spool_tail_read(&start->before, dirname, before,
-							 spool_listed(indexes, before)) ||
+							 spool_listed(indexes, before), readOnly) ||
 			!spool_tail_source(&start->before, fresh->systemId))
 		{
 			return false;
@@ -2777,7 +2864,7 @@ spool_start_read(SpoolStart *start, const char *dirname,
 					  start->last.last.relationLogEnd;
 
 	if ((start->tail != NULL && !spool_tail_check(start->tail)) ||
-		!spool_relations_read(&start->relations, dirname, synced))
+		!spool_relations_read(&start->relations, dirname, synced, readOnly))
 	{
 		return false;
 	}
@@ -2913,9 +3000,12 @@ spool_start_act(SpoolStart *start, SpoolWriter *writer, const char *dirname,
 		return false;
 	}
 
-	/* on disk before last goes, or a crash could leave it directly before the last */
+	/* Persist the missing index before unlinking the files that can still exist. */
 	if (start->leftover > 0 &&
-		(!unlink_file(leftover) || !spool_sync_directory(dirname)))
+		(!spool_sync_directory(dirname) ||
+		 (start->leftoverAssignment[0] != '\0' &&
+		  (!unlink_file(start->leftoverAssignment) || !spool_sync_directory(dirname))) ||
+		 !unlink_file(leftover) || !spool_sync_directory(dirname)))
 	{
 		return false;
 	}
@@ -2938,6 +3028,75 @@ spool_start_act(SpoolStart *start, SpoolWriter *writer, const char *dirname,
 }
 
 
+/* Walk the sealed segments back to W to prove the retained prefix is complete. */
+static bool
+spool_start_prefix(SpoolStart *start, const char *dirname, PQExpBuffer indexes,
+				   uint64_t storedW, uint64_t *durableLSN, uint64_t *readBeforeSeq)
+{
+	SpoolTail *last = start->tail != NULL ? start->tail : &start->before;
+	SpoolHeader header = last->keep > 0 ? last->header : start->header;
+	uint64_t endLSN = last->keep > 0 ? last->last.endLSN : header.lastEndLSN;
+
+	if (start->removed && start->last.headed && last->keep > 0 &&
+		(start->last.header.lastEndLSN != endLSN ||
+		 start->last.header.lastFinalLSN != last->last.finalLSN ||
+		 (start->tail == NULL && !spool_tail_check(last))))
+	{
+		log_error("Spool file \"%s\" does not continue the previous index",
+				  start->last.segment.filename);
+		return false;
+	}
+
+	while (header.lastEndLSN > storedW)
+	{
+		uint64_t seq = spool_highest_below(indexes, header.firstSeq);
+		if (seq == 0)
+		{
+			log_error("Spool directory \"%s\" starts after the stored replay LSN %X/%X",
+					  dirname, LSN_FORMAT_ARGS(storedW));
+			return false;
+		}
+
+		SpoolTail previous;
+		bool read = spool_tail_read(&previous, dirname, seq, true, true) &&
+					spool_tail_source(&previous, header.systemId);
+		bool contiguous = read && previous.headed && previous.header.firstSeq == seq &&
+						  previous.keep > 0 && previous.keep == previous.indexSize &&
+						  previous.last.seq + 1 == header.firstSeq &&
+						  previous.last.endLSN == header.lastEndLSN &&
+						  previous.last.finalLSN == header.lastFinalLSN;
+		bool valid = contiguous && spool_tail_check(&previous);
+		header = previous.header;
+		spool_tail_close(&previous);
+		if (!valid)
+		{
+			if (read && !contiguous)
+			{
+				log_error("Spool directory \"%s\" has a gap after segment %016" PRIX64,
+						  dirname, seq);
+			}
+			return false;
+		}
+	}
+	if (header.firstSeq != SPOOL_FIRST_SEQ && header.lastEndLSN == InvalidXLogRecPtr)
+	{
+		log_error("Spool directory \"%s\" has no predecessor LSN for segment %016" PRIX64,
+				  dirname, header.firstSeq);
+		return false;
+	}
+
+	uint64_t nextSeq = last->keep > 0 ? last->last.seq + 1 : start->header.firstSeq;
+	if (nextSeq == 0)
+	{
+		log_error("Spool directory \"%s\" has no usable next sequence number", dirname);
+		return false;
+	}
+	*durableLSN = endLSN;
+	*readBeforeSeq = nextSeq;
+	return true;
+}
+
+
 /*
  * spool_writer_resume continues the spool of dirname in two passes: the read
  * pass decides every refusal, and only then does the act pass change files.
@@ -2946,7 +3105,9 @@ static bool
 spool_writer_resume(SpoolWriter *writer, const char *dirname,
 					PQExpBuffer segments, PQExpBuffer indexes,
 					const SpoolHeader *fresh, uint64_t confirmedFlushLSN,
-					uint64_t maxSegmentSize, uint64_t storedW)
+					uint64_t maxSegmentSize, uint64_t storedW,
+					uint64_t *durableLSN, bool *retainedHeader,
+					uint64_t *readBeforeSeq, uint64_t *relationEnd)
 {
 	SpoolStart start = {
 		.last = { .segment = { .fd = -1 }, .indexFd = -1 },
@@ -2954,9 +3115,18 @@ spool_writer_resume(SpoolWriter *writer, const char *dirname,
 		.relations = { .fd = -1 }
 	};
 
+	bool readOnly = writer == NULL;
 	bool resumed = spool_start_read(&start, dirname, segments, indexes, fresh,
-									confirmedFlushLSN, storedW) &&
-				   spool_start_act(&start, writer, dirname, maxSegmentSize);
+									confirmedFlushLSN, storedW, readOnly) &&
+				   (readOnly ? spool_start_prefix(&start, dirname, indexes, storedW,
+												  durableLSN, readBeforeSeq) :
+					spool_start_act(&start, writer, dirname, maxSegmentSize));
+
+	if (resumed && readOnly)
+	{
+		*retainedHeader = start.last.headed || start.before.headed;
+		*relationEnd = start.relations.end;
+	}
 
 	spool_tail_close(&start.last);
 	spool_tail_close(&start.before);
@@ -3047,7 +3217,7 @@ spool_writer_open(SpoolWriter *writer, const char *dirname,
 				  spool_scan(dirname, &segments, &indexes) &&
 				  spool_writer_resume(writer, dirname, &segments, &indexes,
 									  &fresh, confirmedFlushLSN,
-									  maxSegmentSize, storedW);
+									  maxSegmentSize, storedW, NULL, NULL, NULL, NULL);
 
 	if (lock >= 0)
 	{
@@ -3061,22 +3231,60 @@ spool_writer_open(SpoolWriter *writer, const char *dirname,
 }
 
 
+/* The supervisor must stop receive, dispatch and prune before this read. */
+bool
+spool_validate_start(const char *dirname, uint64_t systemId,
+					 uint64_t confirmedFlushLSN, uint64_t storedW,
+					 uint64_t *durableLSN, bool *retainedHeader,
+					 uint64_t *readBeforeSeq, uint64_t *relationEnd)
+{
+	PQExpBufferData segments;
+	PQExpBufferData indexes;
+	SpoolHeader fresh = { .firstSeq = SPOOL_FIRST_SEQ, .systemId = systemId };
+
+	initPQExpBuffer(&segments);
+	initPQExpBuffer(&indexes);
+	*durableLSN = InvalidXLogRecPtr;
+	*retainedHeader = false;
+	*readBeforeSeq = SPOOL_FIRST_SEQ;
+	*relationEnd = 0;
+	bool valid = spool_dirname_fits(dirname) && spool_scan(dirname, &segments,
+														   &indexes) &&
+				 spool_writer_resume(NULL, dirname, &segments, &indexes, &fresh,
+									 confirmedFlushLSN, 0, storedW, durableLSN,
+									 retainedHeader,
+									 readBeforeSeq, relationEnd);
+
+	termPQExpBuffer(&segments);
+	termPQExpBuffer(&indexes);
+	return valid;
+}
+
+
 /*
- * spool_remove_segment unlinks the index file of seq and then its segment,
- * each on disk before the next step, so that a kill inside a pass leaves at
- * most the lowest segment without its index file, which a start removes (A39).
+ * An interrupted pass leaves at most the lowest segment without its index.
+ * Sync each unlink before touching the next file so power loss preserves this order.
  */
 static bool
 spool_remove_segment(const char *dirname, uint64_t seq, bool dry_run,
 					 uint64_t *filesDeleted, uint64_t *bytesFreed)
 {
 	char index[MAXPGPATH];
+	char assignment[MAXPGPATH];
 	char segment[MAXPGPATH];
 	struct stat st = { 0 };
-	uint64_t bytes = 0;
+	off_t assignmentSize;
 
 	spool_path(index, dirname, seq, ".idx");
+	spool_path(assignment, dirname, seq, ".asg");
 	spool_path(segment, dirname, seq, ".seg");
+
+	if (!spool_assignment_size(assignment, &assignmentSize))
+	{
+		return false;
+	}
+	uint64_t bytes = assignmentSize < 0 ? 0 : (uint64_t) assignmentSize;
+	const char *files = assignmentSize < 0 ? "index file" : "index and assignment files";
 
 	if (stat(index, &st) == 0)
 	{
@@ -3090,18 +3298,20 @@ spool_remove_segment(const char *dirname, uint64_t seq, bool dry_run,
 
 	if (dry_run)
 	{
-		log_info("Would remove spool segment \"%s\" and its index file, "
-				 "%" PRIu64 " bytes", segment, bytes);
+		log_info("Would remove spool segment \"%s\" and its %s, "
+				 "%" PRIu64 " bytes", segment, files, bytes);
 	}
 	else if (!unlink_file(index) || !spool_sync_directory(dirname) ||
+			 (assignmentSize >= 0 &&
+			  (!unlink_file(assignment) || !spool_sync_directory(dirname))) ||
 			 !unlink_file(segment) || !spool_sync_directory(dirname))
 	{
 		return false;
 	}
 	else
 	{
-		log_info("Removed spool segment \"%s\" and its index file, "
-				 "%" PRIu64 " bytes", segment, bytes);
+		log_info("Removed spool segment \"%s\" and its %s, "
+				 "%" PRIu64 " bytes", segment, files, bytes);
 	}
 
 	*bytesFreed += bytes;
@@ -3153,6 +3363,13 @@ spool_cleanup(const char *dirname, uint64_t storedW, bool dry_run,
 		uint64_t next = spool_lowest_above(&segments, seq);
 
 		cleaned = spool_segment_header(dirname, next, &header, &headed);
+		if (cleaned && headed &&
+			(header.firstSeq != next || header.lastEndLSN == InvalidXLogRecPtr))
+		{
+			log_error("Spool segment %016" PRIX64 " in \"%s\" does not seal "
+												  "its preceding segment", next, dirname);
+			cleaned = false;
+		}
 
 		/*
 		 * A segment is closed when a later one has a valid header, and that
@@ -3295,9 +3512,15 @@ spool_reader_read(SpoolReader *reader)
 		return false;
 	}
 
+	uint64_t readSize = sizeof(bytes);
+	if (reader->readBeforeSeq > 0)
+	{
+		readSize = Min(SPOOL_READER_CHUNK, reader->readBeforeSeq - reader->nextSeq) *
+				   SPOOL_INDEX_RECORD_SIZE;
+	}
 	if (!spool_pread(reader->indexFd, reader->indexFilename, bytes,
-					 Min(sizeof(bytes), size - reader->indexOffset),
-					 reader->indexOffset, &done))
+					 Min(readSize, size - reader->indexOffset), reader->indexOffset,
+					 &done))
 	{
 		return false;
 	}
@@ -3313,7 +3536,8 @@ spool_reader_read(SpoolReader *reader)
 							reader->chunk[reader->chunkCount - 1].seq + 1 :
 							reader->nextSeq;
 
-			bool damaged = offset + SPOOL_INDEX_RECORD_SIZE < size;
+			bool damaged = reader->readBeforeSeq > 0 || offset + SPOOL_INDEX_RECORD_SIZE <
+						   size;
 
 			if (!damaged && !spool_reader_closed(reader, next, &damaged))
 			{
@@ -3357,7 +3581,7 @@ spool_reader_recreatable_first(const char *dirname, bool indexed)
 	SpoolTail tail = { 0 };
 	spool_path(tail.index, dirname, SPOOL_FIRST_SEQ, ".idx");
 	tail.indexFd = open(tail.index, O_RDONLY);
-	bool read = spool_tail_read_index(&tail);
+	bool read = spool_tail_read_index(&tail, false);
 	(void) close(tail.indexFd);
 	return read && tail.keep == 0 && !tail.gap;
 }
@@ -3365,7 +3589,7 @@ spool_reader_recreatable_first(const char *dirname, bool indexed)
 
 static bool
 spool_reader_open_mode(SpoolReader *reader, const char *dirname, uint64_t after,
-					   bool indexOnly)
+					   bool indexOnly, uint64_t readBeforeSeq, uint64_t relationEnd)
 {
 	PQExpBufferData segments;
 	PQExpBufferData indexes;
@@ -3379,7 +3603,8 @@ spool_reader_open_mode(SpoolReader *reader, const char *dirname, uint64_t after,
 		.nextSeq = SPOOL_FIRST_SEQ,
 		.indexFd = -1,
 		.frames = { .fd = -1 },
-		.indexOnly = indexOnly
+		.indexOnly = indexOnly,
+		.readBeforeSeq = readBeforeSeq
 	};
 
 	initPQExpBuffer(&reader->frames.buffer);
@@ -3387,8 +3612,9 @@ spool_reader_open_mode(SpoolReader *reader, const char *dirname, uint64_t after,
 	initPQExpBuffer(&indexes);
 
 	bool opened = spool_dirname_fits(dirname) &&
-				  (indexOnly || spool_relation_cursor_open(&reader->relations,
-														   dirname)) &&
+				  (indexOnly || spool_relation_cursor_open_before(&reader->relations,
+																  dirname,
+																  relationEnd)) &&
 				  spool_scan(dirname, &segments, &indexes);
 	uint64_t *seqs = spool_seqs(&indexes, &count);
 
@@ -3397,6 +3623,11 @@ spool_reader_open_mode(SpoolReader *reader, const char *dirname, uint64_t after,
 	/* the last segment whose header is at or below after holds the next record */
 	for (int i = 0; opened && i < count; i++)
 	{
+		if (readBeforeSeq > 0 && seqs[i] >= readBeforeSeq)
+		{
+			continue;
+		}
+
 		char path[MAXPGPATH];
 		SpoolHeader header = { 0 };
 		bool headed = false;
@@ -3438,13 +3669,15 @@ spool_reader_open_mode(SpoolReader *reader, const char *dirname, uint64_t after,
 	}
 
 	/* If all indexed segments start after the requested prefix, use the first. */
-	reader->missingPrefix = count > 0 && start == 0 && !recreateFirst;
+	bool indexed = first != UINT64_MAX;
+	reader->missingPrefix = indexed && start == 0 && !recreateFirst;
 
 	/* without an index file, the next record is the first one of the lowest segment */
-	if (count == 0 && spool_lowest(&segments) > 0)
+	if (!indexed && !recreateFirst && spool_lowest(&segments) > 0)
 	{
 		reader->nextSeq = spool_lowest(&segments);
-		if (indexOnly && opened)
+		if (indexOnly && opened && (readBeforeSeq == 0 || reader->nextSeq <
+									readBeforeSeq))
 		{
 			SpoolHeader header = { 0 };
 			bool headed = false;
@@ -3462,7 +3695,7 @@ spool_reader_open_mode(SpoolReader *reader, const char *dirname, uint64_t after,
 	termPQExpBuffer(&segments);
 	termPQExpBuffer(&indexes);
 
-	return opened && (recreateFirst || count == 0 ||
+	return opened && (recreateFirst || !indexed ||
 					  spool_reader_switch(reader, start > 0 ? start : first));
 }
 
@@ -3471,7 +3704,7 @@ spool_reader_open_mode(SpoolReader *reader, const char *dirname, uint64_t after,
 bool
 spool_reader_open(SpoolReader *reader, const char *dirname, uint64_t after)
 {
-	return spool_reader_open_mode(reader, dirname, after, false);
+	return spool_reader_open_mode(reader, dirname, after, false, 0, UINT64_MAX);
 }
 
 
@@ -3479,7 +3712,17 @@ spool_reader_open(SpoolReader *reader, const char *dirname, uint64_t after)
 bool
 spool_reader_open_index(SpoolReader *reader, const char *dirname, uint64_t after)
 {
-	return spool_reader_open_mode(reader, dirname, after, true);
+	return spool_reader_open_mode(reader, dirname, after, true, 0, UINT64_MAX);
+}
+
+
+bool
+spool_reader_open_before(SpoolReader *reader, const char *dirname,
+						 uint64_t after, uint64_t readBeforeSeq,
+						 bool indexOnly, uint64_t relationEnd)
+{
+	return spool_reader_open_mode(reader, dirname, after, indexOnly, readBeforeSeq,
+								  relationEnd);
 }
 
 
@@ -3500,6 +3743,13 @@ spool_reader_next(SpoolReader *reader, bool *found)
 		while (reader->chunkNext < reader->chunkCount)
 		{
 			SpoolIndexRecord *record = &reader->chunk[reader->chunkNext++];
+			if (reader->readBeforeSeq > 0 && record->seq != reader->nextSeq)
+			{
+				log_error("Spool file \"%s\" has sequence number %" PRIu64
+						  ", expected %" PRIu64, reader->indexFilename, record->seq,
+						  reader->nextSeq);
+				return false;
+			}
 
 			reader->nextSeq = record->seq + 1;
 
@@ -3517,6 +3767,11 @@ spool_reader_next(SpoolReader *reader, bool *found)
 				*found = true;
 				return true;
 			}
+		}
+
+		if (reader->readBeforeSeq > 0 && reader->nextSeq >= reader->readBeforeSeq)
+		{
+			return true;
 		}
 
 		if (reader->segment > 0 && !spool_reader_read(reader))
@@ -3560,6 +3815,12 @@ spool_reader_next(SpoolReader *reader, bool *found)
 			/* with one, read again: receive may have written it since the read */
 			if (later <= reader->nextSeq)
 			{
+				if (reader->readBeforeSeq > 0)
+				{
+					log_error("Spool directory \"%s\" lost index record %" PRIu64,
+							  reader->dirname, reader->nextSeq);
+					return false;
+				}
 				return true;
 			}
 

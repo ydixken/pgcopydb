@@ -37,6 +37,7 @@ typedef struct DispatchKeyExtractor
 	void *arg;
 	struct DispatchKeyRelation *relations;
 	uint64_t transaction;
+	bool restoring;
 	struct DispatchKeyField *oldFields;
 	int oldCapacity;
 } DispatchKeyExtractor;
@@ -44,6 +45,8 @@ typedef struct DispatchKeyExtractor
 int dispatch_keys_row_limit(void);
 void dispatch_keys_init(DispatchKeys *keys);
 void dispatch_keys_free(DispatchKeys *keys);
+bool dispatch_keys_seed(DispatchKeyExtractor *extractor, uint32_t oid,
+						uint64_t offset, bool uncertain);
 bool dispatch_keys_read(DispatchKeyExtractor *extractor, SpoolReader *reader,
 						struct StreamContext *context, DispatchKeys *keys);
 void dispatch_keys_close(DispatchKeyExtractor *extractor);

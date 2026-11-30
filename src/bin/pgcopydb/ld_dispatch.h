@@ -77,6 +77,10 @@ typedef struct DispatchRunOptions
 	DatabaseCatalog *catalog;
 	PGSQL *target;
 
+	/* Read-only preflight uses the prefix the spool can recover. */
+	uint64_t readBeforeSeq;
+	uint64_t relationEnd;
+
 	/* A sync hook must make fd durable before returning success. */
 	bool (*sync)(const char *path, int fd, void *context);
 	void *syncContext;
@@ -109,5 +113,10 @@ void dispatch_log_close(DispatchLogReader *reader);
 bool dispatch_run(const DispatchRunOptions *options);
 bool dispatch_checkpoint_bound(const char *dirname, uint64_t watermark,
 							   unsigned int workerCount, uint64_t *assignedSeq);
+bool dispatch_validate_facts(const char *dirname, DatabaseCatalog *catalog,
+							 PGSQL *target, uint64_t watermark, uint64_t relationEnd);
+bool dispatch_validate_resume(const DispatchRunOptions *options, uint64_t watermark,
+							  const FollowWorkerProgress *progress, uint64_t *assignedSeq,
+							  bool *originAssigned);
 
 #endif

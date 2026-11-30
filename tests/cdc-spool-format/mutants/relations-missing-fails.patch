@@ -3,10 +3,10 @@ Apply from the repository root with git apply, and never commit it applied.
 
 --- a/src/bin/pgcopydb/ld_spool.c
 +++ b/src/bin/pgcopydb/ld_spool.c
-@@ -1882,12 +1882,6 @@
+@@ -2218,12 +2218,6 @@
  	sformat(log->path, sizeof(log->path), "%s/" SPOOL_RELATION_LOG, dirname);
  
- 	log->fd = open(log->path, O_WRONLY);
+ 	log->fd = open(log->path, readOnly ? O_RDONLY : O_WRONLY);
 -
 -	if (log->fd < 0 && errno == ENOENT && synced == 0)
 -	{

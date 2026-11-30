@@ -247,7 +247,31 @@ tag_case() {
     spool_dir /tmp/tag/pgcopydb performance - tag_slot
     check 'the setup row of a performance directory' 1 "$(setup_rows /tmp/tag/pgcopydb)"
     check 'the tag of a performance directory' performance "$(mode_tag /tmp/tag/pgcopydb)"
-    cleanup_dir /tmp/tag/pgcopydb cleanup-tag tag_slot
+
+    sqlite3 /tmp/tag/pgcopydb/schema/source.db 'update wal_worker_setup set workers = 0 where id = 1;'
+    expect 12 'Invalid worker count 0 in performance catalog' cleanup-bad-count \
+           pgcopydb stream cleanup --slot-name tag_slot --origin tag_slot_origin --dir /tmp/tag/pgcopydb
+    check 'cleanup with invalid topology keeps the base slot and publication' '1|1' \
+          "$(src -c "select count(*) from pg_replication_slots where slot_name = 'tag_slot'")|$(src -c "select count(*) from pg_publication where pubname = 'tag_slot'")"
+
+    # G12 can read a saved parallel topology before G13 can create one.
+    sqlite3 /tmp/tag/pgcopydb/schema/source.db <<'SQL'
+update wal_worker_setup set workers = 2 where id = 1;
+insert into wal_worker_table values (1, 'public', 'decoy', 1, 0, 0, 1);
+SQL
+    src -c "select pg_create_logical_replication_slot('tag_slot_w1', 'pgoutput')" > /dev/null
+    src -c 'create publication tag_slot_t1' > /dev/null
+    timeout 60s psql -X -q -At -v ON_ERROR_STOP=1 -d "${PGCOPYDB_TARGET_PGURI}" \
+        -c "select pg_replication_origin_create('tag_slot_origin_w1')" > /dev/null
+
+    PGCOPYDB_FOLLOW_MODE=sqlite cleanup_dir /tmp/tag/pgcopydb cleanup-tag tag_slot
+    check 'cleanup keeps the decoy worker slot and publication of a performance directory' '1|1' \
+          "$(src -c "select count(*) from pg_replication_slots where slot_name = 'tag_slot_w1'")|$(src -c "select count(*) from pg_publication where pubname = 'tag_slot_t1'")"
+    check 'cleanup drops both performance origins' 0 \
+          "$(timeout 60s psql -X -q -At -v ON_ERROR_STOP=1 -d "${PGCOPYDB_TARGET_PGURI}" \
+              -c "select count(*) from pg_replication_origin where roname in ('tag_slot_origin', 'tag_slot_origin_w1')")"
+    src -c "select pg_drop_replication_slot('tag_slot_w1')" > /dev/null
+    src -c 'drop publication tag_slot_t1' > /dev/null
     echo "PASS [${tc}]"
 }
 

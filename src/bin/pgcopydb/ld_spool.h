@@ -183,6 +183,7 @@ typedef struct SpoolRelationCursor
 	/* the lowest position of a record not applied yet */
 	uint64_t pendingSeq;
 	uint64_t pendingChanges;
+	uint64_t readBefore;       /* UINT64_MAX for a live reader that follows the log */
 } SpoolRelationCursor;
 
 struct StreamContext;
@@ -267,6 +268,7 @@ typedef struct SpoolReader
 	uint64_t changes;           /* change frames of that record returned so far */
 	SpoolFrames frames;
 	SpoolRelationCursor relations;
+	uint64_t readBeforeSeq;     /* 0 for a live reader that follows the tail */
 } SpoolReader;
 
 uint32_t spool_crc32c(const char *data, size_t length);
@@ -307,6 +309,10 @@ bool spool_writer_open(SpoolWriter *writer, const char *dirname,
 					   uint64_t systemId, uint32_t timeline,
 					   uint64_t confirmedFlushLSN, uint64_t maxSegmentSize,
 					   uint64_t storedW);
+bool spool_validate_start(const char *dirname, uint64_t systemId,
+						  uint64_t confirmedFlushLSN, uint64_t storedW,
+						  uint64_t *durableLSN, bool *retainedHeader,
+						  uint64_t *readBeforeSeq, uint64_t *relationEnd);
 
 bool spool_cleanup(const char *dirname, uint64_t storedW, bool dry_run,
 				   uint64_t *filesDeleted, uint64_t *bytesFreed);
@@ -315,6 +321,8 @@ SpoolFrameStatus spool_relation_decode(const char *buf, uint64_t size,
 									   SpoolRelationRecord *record);
 
 bool spool_relation_cursor_open(SpoolRelationCursor *cursor, const char *dirname);
+bool spool_relation_cursor_open_before(SpoolRelationCursor *cursor,
+									   const char *dirname, uint64_t relationEnd);
 bool spool_relation_cursor_read(SpoolRelationCursor *cursor);
 bool spool_relation_cursor_advance(SpoolRelationCursor *cursor,
 								   uint64_t seq, uint64_t changes,
@@ -323,6 +331,9 @@ void spool_relation_cursor_close(SpoolRelationCursor *cursor);
 
 bool spool_reader_open(SpoolReader *reader, const char *dirname, uint64_t after);
 bool spool_reader_open_index(SpoolReader *reader, const char *dirname, uint64_t after);
+bool spool_reader_open_before(SpoolReader *reader, const char *dirname,
+							  uint64_t after, uint64_t readBeforeSeq,
+							  bool indexOnly, uint64_t relationEnd);
 bool spool_reader_next(SpoolReader *reader, bool *found);
 bool spool_reader_frame(SpoolReader *reader, struct StreamContext *context,
 						const char **message, uint32_t *length, bool *done);

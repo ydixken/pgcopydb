@@ -3,8 +3,8 @@ Apply from the repository root with git apply, and never commit it applied.
 
 --- a/src/bin/pgcopydb/ld_spool.c
 +++ b/src/bin/pgcopydb/ld_spool.c
-@@ -2398,7 +2398,6 @@
- 				   spool_start_act(&start, writer, dirname, maxSegmentSize);
+@@ -3129,7 +3129,6 @@
+ 	}
  
  	spool_tail_close(&start.last);
 -	spool_tail_close(&start.before);

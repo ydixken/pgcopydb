@@ -2,30 +2,28 @@ Mutant: the start compares the system identifiers after it removed the leftover 
 Apply from the repository root with git apply, and never commit it applied.
 
 diff --git a/src/bin/pgcopydb/ld_spool.c b/src/bin/pgcopydb/ld_spool.c
-index c1d9088..3500e38 100644
+index 4e18b42..9f03437 100644
 --- a/src/bin/pgcopydb/ld_spool.c
 +++ b/src/bin/pgcopydb/ld_spool.c
-@@ -2559,8 +2559,7 @@ spool_start_read(SpoolStart *start, const char *dirname,
- 	start->header = *fresh;
- 
+@@ -2796,7 +2796,7 @@
  	if (seq > 0 &&
--		(!spool_tail_read(&start->last, dirname, seq, spool_listed(indexes, seq)) ||
+ 		(!spool_tail_read(&start->last, dirname, seq, spool_listed(indexes, seq),
+ 						  readOnly) ||
 -		 !spool_tail_source(&start->last, fresh->systemId)))
-+		!spool_tail_read(&start->last, dirname, seq, spool_listed(indexes, seq)))
++		 (readOnly && !spool_tail_source(&start->last, fresh->systemId))))
  	{
  		return false;
  	}
-@@ -2586,8 +2585,7 @@ spool_start_read(SpoolStart *start, const char *dirname,
- 	if (start->removed && before > 0)
+@@ -2823,7 +2823,7 @@
  	{
  		if (!spool_tail_read(&start->before, dirname, before,
--							 spool_listed(indexes, before)) ||
+ 							 spool_listed(indexes, before), readOnly) ||
 -			!spool_tail_source(&start->before, fresh->systemId))
-+							 spool_listed(indexes, before)))
++			(readOnly && !spool_tail_source(&start->before, fresh->systemId)))
  		{
  			return false;
  		}
-@@ -2728,7 +2726,7 @@ spool_start_read(SpoolStart *start, const char *dirname,
+@@ -2985,7 +2985,7 @@
   */
  static bool
  spool_start_act(SpoolStart *start, SpoolWriter *writer, const char *dirname,
@@ -34,25 +32,25 @@ index c1d9088..3500e38 100644
  {
  	char leftover[MAXPGPATH];
  
-@@ -2758,6 +2756,12 @@ spool_start_act(SpoolStart *start, SpoolWriter *writer, const char *dirname,
- 		return false;
- 	}
- 
-+	if (!spool_tail_source(&start->last, systemId) ||
-+		!spool_tail_source(&start->before, systemId))
+@@ -3014,6 +3014,12 @@
+ 	if (start->removed &&
+ 		(!unlink_file(start->last.index) || !unlink_file(start->last.segment.filename) ||
+ 		 !spool_sync_directory(dirname)))
 +	{
 +		return false;
 +	}
 +
- 	if (start->tail == NULL)
++	if (!spool_tail_source(&start->last, systemId) ||
++		!spool_tail_source(&start->before, systemId))
  	{
- 		return spool_writer_create(writer, dirname, &start->header, maxSegmentSize);
-@@ -2786,7 +2790,7 @@ spool_writer_resume(SpoolWriter *writer, const char *dirname,
+ 		return false;
+ 	}
+@@ -3120,7 +3126,7 @@
+ 									confirmedFlushLSN, storedW, readOnly) &&
+ 				   (readOnly ? spool_start_prefix(&start, dirname, indexes, storedW,
+ 												  durableLSN, readBeforeSeq) :
+-					spool_start_act(&start, writer, dirname, maxSegmentSize));
++					spool_start_act(&start, writer, dirname, maxSegmentSize, fresh->systemId));
  
- 	bool resumed = spool_start_read(&start, dirname, segments, indexes, fresh,
- 									confirmedFlushLSN, storedW) &&
--				   spool_start_act(&start, writer, dirname, maxSegmentSize);
-+				   spool_start_act(&start, writer, dirname, maxSegmentSize, fresh->systemId);
- 
- 	spool_tail_close(&start.last);
- 	spool_tail_close(&start.before);
+ 	if (resumed && readOnly)
+ 	{

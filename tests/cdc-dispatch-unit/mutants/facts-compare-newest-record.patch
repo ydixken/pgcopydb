@@ -1,10 +1,12 @@
 # check: resume uses stored RELATION record
 --- a/src/bin/pgcopydb/ld_facts.c
 +++ b/src/bin/pgcopydb/ld_facts.c
-@@ -255,6 +255,17 @@
+@@ -321,10 +321,21 @@
+ 	uint32_t oid = sqlite3_column_int64(stmt, 0);
  	const char *stored = (const char *) sqlite3_column_text(stmt, 1);
  	int class = sqlite3_column_int(stmt, 2);
  	uint64_t offset = sqlite3_column_int64(stmt, 3);
+ 	SpoolRelationRecord record = { 0 };
 +	SpoolRelationEntry *entries = (SpoolRelationEntry *) relations->entries.data;
 +	for (int i = relations->count - 1; i >= 0; i--)
 +	{
@@ -16,6 +18,8 @@
 +			break;
 +		}
 +	}
- 	SpoolRelationRecord record = { 0 };
- 	int pos = 1;
- 	if (offset >= relations->size ||
+ 	if (!facts_relation_record(relations, oid, offset, &record))
+ 	{
+ 		return false;
+ 	}
+ 

@@ -80,13 +80,22 @@ bool
 follow_checkpoint_open(FollowCheckpointCursor *cursor, const char *dirname,
 					   uint64_t storedW)
 {
+	return follow_checkpoint_open_before(cursor, dirname, storedW, 0);
+}
+
+
+bool
+follow_checkpoint_open_before(FollowCheckpointCursor *cursor, const char *dirname,
+							  uint64_t storedW, uint64_t readBeforeSeq)
+{
 	*cursor = (FollowCheckpointCursor) {
 		.assignments = { .fd = -1 }, .watermark = storedW, .opened = true
 	};
 
 	for (int attempt = 0; attempt < 3; attempt++)
 	{
-		if (spool_reader_open_index(&cursor->reader, dirname, storedW))
+		if (spool_reader_open_before(&cursor->reader, dirname, storedW, readBeforeSeq,
+									 true, UINT64_MAX))
 		{
 			if (!cursor->reader.missingPrefix)
 			{
@@ -110,7 +119,7 @@ follow_checkpoint_open(FollowCheckpointCursor *cursor, const char *dirname,
 
 
 static bool
-follow_checkpoint_index(FollowCheckpointCursor *cursor)
+follow_checkpoint_index(FollowCheckpointCursor *cursor, bool *atEnd)
 {
 	SpoolReader *reader = &cursor->reader;
 	uint64_t expected = reader->nextSeq;
@@ -120,6 +129,14 @@ follow_checkpoint_index(FollowCheckpointCursor *cursor)
 	{
 		return false;
 	}
+	if (atEnd != NULL)
+	{
+		*atEnd = !found;
+		if (!found)
+		{
+			return true;
+		}
+	}
 	if (!found || reader->record.seq != expected ||
 		reader->record.endLSN <= cursor->scannedLSN)
 	{
@@ -128,6 +145,58 @@ follow_checkpoint_index(FollowCheckpointCursor *cursor)
 	}
 	cursor->scannedLSN = reader->record.endLSN;
 	return true;
+}
+
+
+bool
+follow_checkpoint_resume_gap(const char *dirname, uint64_t storedW,
+							 const FollowCheckpoint *checkpoint, uint64_t readBeforeSeq)
+{
+	uint64_t before = checkpoint->finishWatermark;
+	uint64_t confirm = checkpoint->finishConfirm;
+	if (confirm == 0 || storedW >= confirm)
+	{
+		return true;
+	}
+	if (storedW == 0 || before < storedW || before > checkpoint->lowWaterMark)
+	{
+		log_error(
+			"Refusing to resume: single-slot finish interval has no committed prefix");
+		return false;
+	}
+
+	FollowCheckpointCursor cursor = { 0 };
+	if (!follow_checkpoint_open_before(&cursor, dirname, storedW, readBeforeSeq))
+	{
+		return false;
+	}
+	bool sawWatermark = before == storedW;
+	bool valid = false;
+	bool atEnd = false;
+	while (follow_checkpoint_index(&cursor, &atEnd))
+	{
+		if (atEnd)
+		{
+			valid = sawWatermark;
+			break;
+		}
+		SpoolIndexRecord *next = &cursor.reader.record;
+		if (next->endLSN > before)
+		{
+			/* The next COMMIT may start exactly at the old safe confirm position. */
+			valid = sawWatermark && next->finalLSN >= confirm &&
+					next->endLSN > next->finalLSN;
+			break;
+		}
+		sawWatermark = sawWatermark || next->endLSN == before;
+	}
+	follow_checkpoint_close(&cursor);
+	if (!valid)
+	{
+		log_error(
+			"Refusing to resume: retained index contradicts single-slot finish interval");
+	}
+	return valid;
 }
 
 
@@ -183,7 +252,8 @@ follow_checkpoint_walk(FollowCheckpointCursor *cursor, FollowCheckpoint *checkpo
 	while (cursor->scannedLSN > cursor->watermark ||
 		   cursor->reader.nextSeq <= assignedSeq)
 	{
-		if (cursor->scannedLSN <= cursor->watermark && !follow_checkpoint_index(cursor))
+		if (cursor->scannedLSN <= cursor->watermark && !follow_checkpoint_index(cursor,
+																				NULL))
 		{
 			follow_checkpoint_close(cursor);
 			return false;
@@ -239,7 +309,7 @@ follow_checkpoint_cover_cut(FollowCheckpointCursor *cursor, uint64_t cut,
 	while (cursor->scannedLSN <= cursor->watermark &&
 		   cursor->reader.nextSeq <= durableSeq)
 	{
-		if (!follow_checkpoint_index(cursor))
+		if (!follow_checkpoint_index(cursor, NULL))
 		{
 			follow_checkpoint_close(cursor);
 			return false;

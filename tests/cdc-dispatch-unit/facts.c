@@ -63,6 +63,17 @@ test_class(void)
 }
 
 
+static bool
+test_legacy_seed(void *arg, uint32_t oid, uint64_t offset, bool uncertain)
+{
+	uint64_t *expected = arg;
+	check(oid == 7 && offset == *expected && uncertain == (*expected != 0),
+		  "an older distinct RELATION makes the legacy seed uncertain");
+	*expected = UINT64_MAX;
+	return true;
+}
+
+
 static void
 test_compare(PGSQL *target)
 {
@@ -86,24 +97,50 @@ test_compare(PGSQL *target)
 		  cursor.count == 2, "read both RELATION records");
 	spool_writer_close(&writer);
 	sformat(catalog.dbfile, sizeof(catalog.dbfile), "%s/source.db", dir);
-	check(catalog_init(&catalog) && facts_store(&catalog, 7, 0, FACT_KEYED),
+	check(catalog_init(&catalog) && facts_store(&catalog, 7, 0, FACT_KEYED, 5),
 		  "store facts for the first record");
-	check(facts_compare(&catalog, target, &cursor), "resume uses stored RELATION record");
+	check(facts_compare(&catalog, target, &cursor, 0),
+		  "resume uses stored RELATION record");
 	check(pgsql_execute(target,
 						"create table facts.inc2 partition of facts.inc for values in (2)")
 		  &&
-		  facts_compare(&catalog, target, &cursor),
+		  facts_compare(&catalog, target, &cursor, 0),
 		  "equivalent partition preserves facts");
+	check(facts_store(&catalog, 7, second, FACT_SERIAL, 10) &&
+		  facts_compare(&catalog, target, &cursor, 0),
+		  "store the FULL definition before its barrier commits");
 	check(pgsql_execute(target, "create unique index on facts.inc1(v)"),
 		  "add target index");
-	check(!facts_compare(&catalog, target, &cursor),
+	DatabaseCatalog readonly = { .type = DATABASE_CATALOG_TYPE_SOURCE };
+	strlcpy(readonly.dbfile, catalog.dbfile, sizeof(readonly.dbfile));
+	check(catalog_open_readonly(&readonly) && sqlite3_db_readonly(readonly.db, "main") ==
+		  1,
+		  "open the facts catalog read-only");
+	check(!facts_compare(&readonly, target, &cursor, 5),
 		  "changed target class refuses resume");
-	check(facts_store(&catalog, 7, second, FACT_SERIAL) &&
-		  facts_compare(&catalog, target, &cursor),
-		  "replace facts at a definition change");
-	check(facts_store(&catalog, 7, second + 1, FACT_SERIAL) &&
-		  !facts_compare(&catalog, target, &cursor),
+	check(facts_compare(&readonly, target, &cursor, 10) && catalog_close(&readonly),
+		  "saved watermark retires the superseded class");
+	check(sentinel_setup(&catalog, 0, 0, false) &&
+		  sentinel_update_replay_lsn_guarded(&catalog, 10),
+		  "persist the replacement watermark");
+	check(facts_store(&catalog, 7, second + 1, FACT_SERIAL, 15) &&
+		  !facts_compare(&catalog, target, &cursor, 10),
 		  "wrong stored record offset refuses resume");
+	RelationClass class;
+	check(!facts_lookup(&catalog, 7, 0, 0, &class) &&
+		  facts_lookup(&catalog, 7, second, 0, &class) && class == FACT_SERIAL,
+		  "prune only the superseded proof through the saved watermark");
+	char legacySQL[BUFSIZE];
+	for (uint64_t offset = 0; offset <= second; offset += second)
+	{
+		sformat(legacySQL, sizeof(legacySQL),
+				"insert or replace into cdc_target_facts values(7,'serial',2,%" PRIu64 ")",
+				offset);
+		uint64_t expected = offset;
+		check(catalog_execute(&catalog, legacySQL) &&
+			  facts_restore(&catalog, &cursor, 0, 0, test_legacy_seed, &expected) &&
+			  expected == UINT64_MAX, "seed the legacy relation proof");
+	}
 	spool_relation_cursor_close(&cursor);
 	check(catalog_close(&catalog), "close facts catalog");
 	(void) semaphore_finish(&catalog.sema);

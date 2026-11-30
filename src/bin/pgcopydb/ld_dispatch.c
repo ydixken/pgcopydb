@@ -256,6 +256,26 @@ dispatch_writer_compare(const void *left, const void *right)
 }
 
 
+static DispatchMapKey
+dispatch_key_at(const DispatchKeys *keys, size_t rowCount, size_t i)
+{
+	if (i < rowCount)
+	{
+		uint64_t hash;
+		memcpy(&hash, keys->rows.data + i * sizeof(hash), sizeof(hash)); /* IGNORE-BANNED */
+		return (DispatchMapKey) {
+				   hash, false
+		};
+	}
+	DispatchTableKey table;
+	const char *data = keys->tables.data + (i - rowCount) * sizeof(table);
+	memcpy(&table, data, sizeof(table)); /* IGNORE-BANNED */
+	return (DispatchMapKey) {
+			   table.oid, true
+	};
+}
+
+
 bool
 dispatch_assign(const DispatchMap *map, const SpoolIndexRecord *txn,
 				const DispatchKeys *keys, const FollowWorkerProgress *workers,
@@ -290,27 +310,8 @@ dispatch_assign(const DispatchMap *map, const SpoolIndexRecord *txn,
 	bool valid = true;
 	for (size_t i = 0; i < keyCount; i++)
 	{
-		DispatchMapKey key;
-		if (i < rowCount)
-		{
-			uint64_t hash;
-			const char *row = keys->rows.data + i * sizeof(hash);
-			memcpy(&hash, row, sizeof(hash)); /* IGNORE-BANNED */
-			key = (DispatchMapKey) {
-				hash, false
-			};
-		}
-		else
-		{
-			DispatchTableKey table;
-			const char *data = keys->tables.data + (i - rowCount) * sizeof(table);
-			memcpy(&table, data, sizeof(table)); /* IGNORE-BANNED */
-			key = (DispatchMapKey) {
-				table.oid, true
-			};
-		}
-
-		DispatchMapEntry *entry = dispatch_map_entry(map, key);
+		DispatchMapEntry *entry = dispatch_map_entry(map, dispatch_key_at(keys, rowCount,
+																		  i));
 		if (entry == NULL)
 		{
 			continue;
@@ -691,7 +692,8 @@ dispatch_pruned_log(const DispatchRunOptions *options, uint64_t watermark,
 					uint64_t segment, DispatchLogReader *log)
 {
 	SpoolReader retained = { 0 };
-	bool opened = spool_reader_open_index(&retained, options->dirname, watermark);
+	bool opened = spool_reader_open_before(&retained, options->dirname, watermark,
+										   options->readBeforeSeq, true, UINT64_MAX);
 	uint64_t first = retained.segment;
 	bool covered = opened && !retained.missingPrefix && retained.indexFd >= 0 &&
 				   segment < first;
@@ -1116,7 +1118,7 @@ dispatch_classify_relation(DispatchState *state, PgoutputRelationCache *relation
 	if (persist && !entry->stored)
 	{
 		if (!facts_store(state->options->catalog, entry->oid, entry->recordOffset,
-						 entry->class))
+						 entry->class, state->reader.record.endLSN))
 		{
 			return false;
 		}
@@ -1131,7 +1133,13 @@ dispatch_classify_relation(DispatchState *state, PgoutputRelationCache *relation
 static bool
 dispatch_classify(void *arg, PgoutputRelationCache *relation, RelationClass *class)
 {
-	return dispatch_classify_relation(arg, relation, true, class);
+	DispatchState *state = arg;
+	if (state->extractor.restoring)
+	{
+		return facts_lookup(state->options->catalog, relation->relOid,
+							relation->spoolRecordOffset, state->watermark, class);
+	}
+	return dispatch_classify_relation(state, relation, true, class);
 }
 
 
@@ -1154,7 +1162,6 @@ dispatch_start_facts(DispatchState *state)
 	SpoolRelationCursor relations;
 	StreamContext context = { 0 };
 	bool ok = spool_relation_cursor_open(&relations, options->dirname) &&
-			  facts_compare(options->catalog, options->target, &relations) &&
 			  spool_relation_cursor_advance(&relations, UINT64_MAX, UINT64_MAX, &context);
 	PgoutputRelationCache *relation = NULL;
 	PgoutputRelationCache *next = NULL;
@@ -1164,6 +1171,29 @@ dispatch_start_facts(DispatchState *state)
 		ok = ok && dispatch_classify_relation(state, relation, false, &class);
 	}
 	dispatch_free_context(&context);
+	spool_relation_cursor_close(&relations);
+	return ok;
+}
+
+
+bool
+dispatch_validate_facts(const char *dirname, DatabaseCatalog *catalog,
+						PGSQL *target, uint64_t watermark, uint64_t relationEnd)
+{
+	SpoolRelationCursor relations = { 0 };
+	char path[MAXPGPATH];
+	if (sformat(path, sizeof(path), "%s/" SPOOL_RELATION_LOG, dirname) >=
+		(int) sizeof(path))
+	{
+		log_error("Relation log path in \"%s\" is too long", dirname);
+		return false;
+	}
+
+	struct stat st;
+	bool missing = stat(path, &st) < 0 && errno == ENOENT;
+	bool ok = ((missing && (relationEnd == 0 || relationEnd == UINT64_MAX)) ||
+			   spool_relation_cursor_open_before(&relations, dirname, relationEnd)) &&
+			  facts_compare(catalog, target, &relations, watermark);
 	spool_relation_cursor_close(&relations);
 	return ok;
 }
@@ -1245,26 +1275,198 @@ dispatch_next_record(DispatchState *state, uint64_t durable, bool *available)
 }
 
 
-/* Check the first retained transaction before publishing a recovered prefix. */
 static bool
-dispatch_validate_start(DispatchState *state, const DispatchRecovery *recovery)
+dispatch_seed_relation(void *arg, uint32_t oid, uint64_t offset, bool uncertain)
 {
+	DispatchState *state = arg;
+	return dispatch_keys_seed(&state->extractor, oid, offset, uncertain);
+}
+
+
+static bool
+dispatch_rebuild_waits(const DispatchState *state, const SpoolAssignmentRecord *record)
+{
+	uint64_t waits[MAX_WAL_WORKERS] = { 0 };
+	uint64_t required[MAX_WAL_WORKERS] = { 0 };
+	for (unsigned int i = 0; i < record->waitCount; i++)
+	{
+		const SpoolAssignmentWait *wait = &record->waits[i];
+		waits[wait->worker] = wait->endLSN;
+	}
+	if (record->barrier)
+	{
+		for (unsigned int i = 0; i < state->options->workerCount; i++)
+		{
+			const DispatchTxn *tail = state->map.workers[i].tail;
+			if (tail != NULL)
+			{
+				required[i] = tail->endLSN;
+			}
+		}
+	}
+	else
+	{
+		const DispatchKeys *keys = &state->keys;
+		size_t rows = keys->rows.len / sizeof(uint64_t);
+		size_t count = rows + keys->tables.len / sizeof(DispatchTableKey);
+		for (size_t i = 0; i < count; i++)
+		{
+			DispatchMapEntry *entry = dispatch_map_entry(&state->map,
+														 dispatch_key_at(keys, rows, i));
+			if (entry != NULL)
+			{
+				unsigned int worker = entry->writer.worker;
+				required[worker] = Max(required[worker], entry->writer.endLSN);
+			}
+		}
+	}
+	for (unsigned int i = 0; i < state->options->workerCount; i++)
+	{
+		if (i != record->worker && required[i] > waits[i])
+		{
+			log_error("Refusing to resume: assignment %" PRIu64
+					  " lacks a wait for pending work on worker %u", record->seq, i);
+			return false;
+		}
+	}
+	return true;
+}
+
+
+static bool
+dispatch_rebuild_record(DispatchState *state, const SpoolAssignmentRecord *record,
+						unsigned int *barrierWorker, uint64_t *barrierEnd,
+						bool *originAssigned)
+{
+	const unsigned int workers = state->options->workerCount;
+	const SpoolIndexRecord *txn = &state->reader.record;
+	uint64_t progress = state->workers[record->worker].progress;
+
+	if (*barrierWorker < workers &&
+		(record->barrier ? record->worker != *barrierWorker :
+		 *barrierEnd > state->workers[*barrierWorker].progress))
+	{
+		log_error(
+			"Refusing to resume: assignment %" PRIu64 " crosses a recovered barrier",
+			record->seq);
+		return false;
+	}
+	if (record->endLSN <= progress)
+	{
+		for (unsigned int i = 0; i < record->waitCount; i++)
+		{
+			const SpoolAssignmentWait *wait = &record->waits[i];
+			if (wait->endLSN > state->workers[wait->worker].progress)
+			{
+				log_error("Refusing to resume: committed assignment %" PRIu64
+						  " has an unfinished dependency on worker %u", record->seq,
+						  wait->worker);
+				return false;
+			}
+		}
+		if (originAssigned != NULL && record->endLSN == progress)
+		{
+			originAssigned[record->worker] = true;
+		}
+	}
+
+	/* The recorded barrier decision survives changes to the configured row limit. */
+	state->extractor.rowLimit = record->barrier ? 0 : UINT64_MAX;
+	if (!dispatch_keys_read(&state->extractor, &state->reader, &state->context,
+							&state->keys) || !dispatch_rebuild_waits(state, record))
+	{
+		return false;
+	}
+	if (!record->barrier && state->keys.barrier != BARRIER_NONE)
+	{
+		log_error("Refusing to resume: assignment %" PRIu64 " needs a barrier",
+				  record->seq);
+		return false;
+	}
+	state->keys.barrier = record->barrier ? BARRIER_RELATION : BARRIER_NONE;
+	*barrierWorker = record->barrier ? record->worker : workers;
+	*barrierEnd = record->endLSN;
+	return dispatch_map_replay(&state->map, txn, record->worker, &state->keys,
+							   state->watermark, progress);
+}
+
+
+static bool
+dispatch_rebuild(DispatchState *state, const DispatchRecovery *recovery,
+				 uint64_t durable, bool *originAssigned)
+{
+	SpoolReader *reader = &state->reader;
+	bool available = false;
+	if (reader->missingPrefix || recovery->lastSeq > durable)
+	{
+		log_error(
+			"Refusing to resume: assignment log is missing its durable index prefix");
+		return false;
+	}
+
+	/* W chooses the segment, but verify the index order through its prefix. */
+	reader->after = 0;
+	if (!dispatch_next_record(state, durable, &available))
+	{
+		return false;
+	}
+	uint64_t seq = available ? reader->record.seq - 1 : reader->nextSeq - 1;
+	if (!facts_restore(state->options->catalog, &reader->relations, state->watermark,
+					   seq, dispatch_seed_relation, state))
+	{
+		return false;
+	}
+
 	if (recovery->lastLSN <= state->watermark)
 	{
 		return true;
 	}
-	bool available;
-	if (!dispatch_next_record(state, recovery->lastSeq, &available))
+	if (!available || reader->record.seq < recovery->firstSeq)
 	{
+		log_error("Recovered assignments do not start at the first transaction above W");
 		return false;
 	}
-	if (!available || state->reader.record.seq < recovery->firstSeq)
+
+	DispatchLogReader log = { .fd = -1 };
+	uint64_t segment = 0;
+	unsigned int barrierWorker = state->options->workerCount;
+	uint64_t barrierEnd = 0;
+	state->extractor.restoring = true;
+	bool ok = true;
+	while (ok && available && reader->record.seq <= recovery->lastSeq)
 	{
-		log_error(
-			"Recovered assignments do not start at the first transaction above the watermark");
-		return false;
+		if (segment != reader->segment)
+		{
+			dispatch_log_close(&log);
+			segment = reader->segment;
+			ok = dispatch_log_open(&log, reader->dirname, segment);
+		}
+		SpoolAssignmentRecord record;
+		bool found = false;
+		do {
+			ok = ok && dispatch_log_next(&log, recovery->lastSeq, &record, &found);
+		} while (ok && found && record.seq < reader->record.seq);
+		if (!ok || !found || record.seq != reader->record.seq ||
+			record.endLSN != reader->record.endLSN)
+		{
+			log_error("Missing recovered assignment for transaction %" PRIu64,
+					  reader->record.seq);
+			ok = false;
+			break;
+		}
+		ok = dispatch_rebuild_record(state, &record, &barrierWorker, &barrierEnd,
+									 originAssigned);
+		state->hasRecord = false;
+		if (record.seq == recovery->lastSeq)
+		{
+			break;
+		}
+		ok = ok && dispatch_next_record(state, recovery->lastSeq, &available);
 	}
-	return true;
+	dispatch_log_close(&log);
+	state->extractor.rowLimit = state->options->barrierRows;
+	state->extractor.restoring = false;
+	return ok;
 }
 
 
@@ -1340,12 +1542,6 @@ dispatch_loop(DispatchState *state, const DispatchRecovery *recovery)
 	}
 	unsigned int barrierWorker = recovery->barrierWorker;
 
-	/* Drain recovered work until the startup path can rebuild its dependencies. */
-	if (!dispatch_drain(state, workerEnd))
-	{
-		return false;
-	}
-
 	while (!dispatch_stopping(state))
 	{
 		bool available;
@@ -1365,12 +1561,6 @@ dispatch_loop(DispatchState *state, const DispatchRecovery *recovery)
 			}
 			continue;
 		}
-		if (txn->seq <= recovery->lastSeq)
-		{
-			state->hasRecord = false;
-			continue;
-		}
-
 		dispatch_progress(state);
 		if (!dispatch_budget_open(&state->map, state->workers, options->workerCount,
 								  options->groupMaxTxns, options->groupMaxRows))
@@ -1446,6 +1636,78 @@ dispatch_loop(DispatchState *state, const DispatchRecovery *recovery)
 }
 
 
+static void
+dispatch_close(DispatchState *state)
+{
+	DispatchRelation *relation = NULL;
+	DispatchRelation *next = NULL;
+	HASH_ITER(hh, state->relations, relation, next)
+	{
+		HASH_DEL(state->relations, relation);
+		free(relation);
+	}
+	dispatch_free_context(&state->context);
+	dispatch_keys_close(&state->extractor);
+	dispatch_keys_free(&state->keys);
+	dispatch_map_free(&state->map);
+	spool_reader_close(&state->reader);
+	(void) close(state->log.fd);
+}
+
+
+bool
+dispatch_validate_resume(const DispatchRunOptions *options, uint64_t watermark,
+						 const FollowWorkerProgress *progress, uint64_t *assignedSeq,
+						 bool *originAssigned)
+{
+	if (options->workerCount < 2 || options->workerCount > MAX_WAL_WORKERS ||
+		options->catalog == NULL || options->target == NULL || progress == NULL ||
+		assignedSeq == NULL)
+	{
+		log_error("Invalid dispatcher recovery setup");
+		return false;
+	}
+
+	uint64_t relationEnd = options->readBeforeSeq == 0 ? UINT64_MAX :
+						   options->relationEnd;
+	DispatchRecovery recovery = { .barrierWorker = options->workerCount };
+	if (!dispatch_validate_facts(options->dirname, options->catalog, options->target,
+								 watermark, relationEnd) ||
+		!dispatch_recover(options, watermark, false, &recovery))
+	{
+		return false;
+	}
+	if (options->readBeforeSeq != 0 && recovery.lastSeq >= options->readBeforeSeq)
+	{
+		log_error(
+			"Refusing to resume: assignment log extends past the recoverable spool");
+		return false;
+	}
+	if (recovery.lastLSN > watermark)
+	{
+		DispatchState state = {
+			.options = options, .watermark = watermark, .log = { .fd = -1 },
+			.extractor = { .classify = dispatch_classify, .arg = &state }
+		};
+		dispatch_keys_init(&state.keys);
+		for (unsigned int i = 0; i < options->workerCount; i++)
+		{
+			state.workers[i].progress = progress[i].progress;
+		}
+		bool ok = spool_reader_open_before(&state.reader, options->dirname, watermark,
+										   options->readBeforeSeq, false, relationEnd) &&
+				  dispatch_rebuild(&state, &recovery, recovery.lastSeq, originAssigned);
+		dispatch_close(&state);
+		if (!ok)
+		{
+			return false;
+		}
+	}
+	*assignedSeq = recovery.lastSeq;
+	return true;
+}
+
+
 bool
 dispatch_run(const DispatchRunOptions *options)
 {
@@ -1472,13 +1734,23 @@ dispatch_run(const DispatchRunOptions *options)
 	dispatch_keys_init(&state.keys);
 
 	DispatchRecovery recovery = { .barrierWorker = options->workerCount };
-	bool ok = spool_reader_open(&state.reader, options->dirname, state.watermark);
+	DispatchRecovery synced = { .barrierWorker = options->workerCount };
+	dispatch_progress(&state);
 
-	/* W picks a segment, but validate its index order before dropping old records. */
-	state.reader.after = 0;
-	ok = ok && dispatch_start_facts(&state) &&
-		 dispatch_recover(options, state.watermark, true, &recovery) &&
-		 dispatch_validate_start(&state, &recovery);
+	/* Build privately so a refusal cannot trim or publish an assignment. */
+	bool ok = spool_reader_open(&state.reader, options->dirname, state.watermark) &&
+			  facts_compare(options->catalog, options->target, &state.reader.relations,
+							state.watermark) && dispatch_start_facts(&state) &&
+			  dispatch_recover(options, state.watermark, false, &recovery) &&
+			  dispatch_rebuild(&state, &recovery, shared_load(
+								   &options->shared->durableSeq),
+							   NULL) &&
+			  dispatch_recover(options, state.watermark, true, &synced);
+	if (ok && synced.lastSeq != recovery.lastSeq)
+	{
+		log_error("Assignment log changed during recovery");
+		ok = false;
+	}
 	if (ok)
 	{
 		state.publishedSeq = recovery.lastSeq;
@@ -1487,18 +1759,6 @@ dispatch_run(const DispatchRunOptions *options)
 	}
 
 	dispatch_log_stats(&state);
-	DispatchRelation *relation = NULL;
-	DispatchRelation *next = NULL;
-	HASH_ITER(hh, state.relations, relation, next)
-	{
-		HASH_DEL(state.relations, relation);
-		free(relation);
-	}
-	dispatch_free_context(&state.context);
-	dispatch_keys_close(&state.extractor);
-	dispatch_keys_free(&state.keys);
-	dispatch_map_free(&state.map);
-	spool_reader_close(&state.reader);
-	(void) close(state.log.fd);
+	dispatch_close(&state);
 	return ok;
 }

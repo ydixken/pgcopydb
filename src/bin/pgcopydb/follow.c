@@ -23,6 +23,7 @@
 #include "ld_store.h"
 #include "ld_stream.h"
 #include "log.h"
+#include "pgsql_timeline.h"
 #include "progress.h"
 #include "signals.h"
 
@@ -2702,6 +2703,8 @@ typedef struct SingleSlotFollow
 	uint64_t endpos;
 	uint64_t generation;
 	uint64_t cut;
+	uint64_t readBeforeSeq;
+	uint64_t relationEnd;
 	bool endposInitialized;
 	bool closeHold;
 	bool restart;
@@ -2731,6 +2734,26 @@ follow_single_slot_readonly(DatabaseCatalog *source, DatabaseCatalog *readonly)
 }
 
 
+static bool
+follow_single_slot_setup_matches(StreamSpecs *specs, bool required)
+{
+	int count = 0;
+	char tag[WAL_HIGH_TRAFFIC_TABLES_BUFSIZE] = { 0 };
+	bool found = false;
+	if (!catalog_read_wal_worker_setup(specs->sourceDB, &count, tag, sizeof(tag), &found))
+	{
+		return false;
+	}
+	if ((required && !found) || (found && count != specs->walWorkers))
+	{
+		log_error("Refusing the work directory: expected a performance setup "
+				  "with %d WAL workers, found %d", specs->walWorkers, count);
+		return false;
+	}
+	return true;
+}
+
+
 /* Use a new read-only handle so refusal never triggers a catalog upgrade. */
 bool
 follow_single_slot_read_checkpoint(StreamSpecs *specs,
@@ -2738,23 +2761,40 @@ follow_single_slot_read_checkpoint(StreamSpecs *specs,
 								   CopyDBSentinel *sentinel)
 {
 	DatabaseCatalog readonly = { 0 };
-
-	int count = 0;
-	char tag[WAL_HIGH_TRAFFIC_TABLES_BUFSIZE] = { 0 };
-	bool found = false;
+	StreamSpecs layout = {
+		.sourceDB = &readonly, .slot = specs->slot,
+		.followMode = specs->followMode, .walWorkers = specs->walWorkers
+	};
 	bool valid = follow_single_slot_readonly(specs->sourceDB, &readonly) &&
-				 catalog_read_wal_worker_setup(&readonly, &count, tag,
-											   sizeof(tag), &found);
-	if (valid && (!found || count != specs->walWorkers || !streq(tag, "performance")))
+				 copydb_check_cdc_layout(&layout) &&
+				 follow_single_slot_setup_matches(&layout, true);
+	if (valid && (!sentinel_get_checkpoint(&readonly, specs->walWorkers, checkpoint) ||
+				  !sentinel_get(&readonly, sentinel)))
 	{
-		log_error("Refusing the work directory: expected a performance setup "
-				  "with %d WAL workers", specs->walWorkers);
+		log_error("Refusing the work directory: retained replication slots require "
+				  "their recovery state");
 		valid = false;
 	}
-	valid = valid && sentinel_get_checkpoint(&readonly, specs->walWorkers, checkpoint) &&
-			sentinel_get(&readonly, sentinel);
 	bool closed = catalog_close(&readonly);
 	return valid && closed;
+}
+
+
+static DispatchRunOptions
+follow_single_slot_dispatch_options(SingleSlotFollow *follow, DatabaseCatalog *catalog,
+									PGSQL *target)
+{
+	ApplyGroupLimits group = apply_group_limits();
+	return (DispatchRunOptions) {
+			   .dirname = follow->specs->paths.dir,
+			   .shared = follow->specs->shared,
+			   .workerCount = follow->count,
+			   .groupMaxTxns = group.txns,
+			   .groupMaxRows = group.rows,
+			   .barrierRows = dispatch_keys_row_limit(),
+			   .catalog = catalog,
+			   .target = target
+	};
 }
 
 
@@ -2766,6 +2806,79 @@ follow_single_slot_close_catalogs(CopyDataSpec *copySpecs, StreamSpecs *specs)
 		   (specs->outputDB == NULL || catalog_close(specs->outputDB)) &&
 		   (specs->replayDB == NULL || catalog_close(specs->replayDB)) &&
 		   (specs->targetDB == NULL || catalog_close(specs->targetDB));
+}
+
+
+static bool
+follow_single_slot_source(SingleSlotFollow *follow)
+{
+	StreamSpecs *specs = follow->specs;
+	ConnStrings *connections = specs->connStrings;
+	DatabaseCatalog readonly = { 0 };
+	ReplicationSlot slot = { 0 };
+
+	bool ok = follow_single_slot_readonly(specs->sourceDB, &readonly) &&
+			  catalog_read_replication_slot(&readonly, &slot);
+	bool closed = catalog_close(&readonly);
+	if (!ok || !closed || slot.lsn == InvalidXLogRecPtr ||
+		!streq(slot.slotName, specs->slot.slotName) || slot.plugin != specs->slot.plugin)
+	{
+		log_error("Refusing the work directory: the source slot requires its "
+				  "recorded recovery state");
+		return false;
+	}
+
+	PGSQL source = { 0 };
+	uint64_t confirmed = InvalidXLogRecPtr;
+	ok = pgsql_init(&source, connections->source_pguri, PGSQL_CONN_SOURCE) &&
+		 pgsql_check_wal_worker_slot(&source, slot.slotName, slot.lsn);
+
+	/* An old sender can still move confirmed_flush_lsn until it releases the slot. */
+	for (int attempt = 0; ok && confirmed == InvalidXLogRecPtr; attempt++)
+	{
+		ok = pgsql_replication_slot_inactive_lsn(&source, slot.slotName, &confirmed);
+		if (!ok || confirmed != InvalidXLogRecPtr || attempt == 299 ||
+			get_current_signal(0) != 0)
+		{
+			break;
+		}
+		pg_usleep(100 * 1000L);
+	}
+	pgsql_finish(&source);
+	if (!ok || confirmed < slot.lsn)
+	{
+		log_error("Refusing the work directory: could not verify the source slot \"%s\"",
+				  slot.slotName);
+		return false;
+	}
+
+	PGSQL replication = { 0 };
+	IdentifySystem system = { 0 };
+	ok = pgsql_init(&replication, connections->logrep_pguri, PGSQL_CONN_SOURCE) &&
+		 pgsql_identify_system(&replication, &system, NULL);
+	pgsql_finish(&replication);
+	uint64_t durable = InvalidXLogRecPtr;
+	uint64_t watermark = follow->checkpoint.lowWaterMark;
+	bool retainedHeader = false;
+	if (!ok || !spool_validate_start(specs->paths.dir, system.identifier,
+									 confirmed, watermark, &durable, &retainedHeader,
+									 &follow->readBeforeSeq, &follow->relationEnd))
+	{
+		return false;
+	}
+	if (!retainedHeader && confirmed > slot.lsn)
+	{
+		log_error("Refusing the work directory: the source slot confirmed WAL "
+				  "beyond creation without a retained spool header");
+		return false;
+	}
+	if (watermark > Max(durable, slot.lsn))
+	{
+		log_error("Refusing the work directory: retained spool ends before replay "
+				  "LSN %X/%X", LSN_FORMAT_ARGS(watermark));
+		return false;
+	}
+	return true;
 }
 
 
@@ -2859,18 +2972,9 @@ follow_single_slot_dispatch(SingleSlotFollow *follow)
 		(void) set_ps_title("pgcopydb: follow dispatch");
 
 		PGSQL target = { 0 };
-		ApplyGroupLimits group = apply_group_limits();
-		DispatchRunOptions options = {
-			.dirname = specs->paths.dir,
-			.shared = specs->shared,
-			.parent = parent,
-			.workerCount = follow->count,
-			.groupMaxTxns = group.txns,
-			.groupMaxRows = group.rows,
-			.barrierRows = dispatch_keys_row_limit(),
-			.catalog = specs->sourceDB,
-			.target = &target
-		};
+		DispatchRunOptions options = follow_single_slot_dispatch_options(
+			follow, specs->sourceDB, &target);
+		options.parent = parent;
 		bool ok = catalog_open(specs->sourceDB) &&
 				  pgsql_init(&target, specs->connStrings->target_pguri,
 							 PGSQL_CONN_TARGET) &&
@@ -3091,7 +3195,8 @@ static bool
 follow_single_slot_checkpoint_equal(const FollowCheckpoint *a,
 									const FollowCheckpoint *b, unsigned int count)
 {
-	if (a->lowWaterMark != b->lowWaterMark)
+	if (a->lowWaterMark != b->lowWaterMark || a->finishWatermark != b->finishWatermark ||
+		a->finishConfirm != b->finishConfirm)
 	{
 		return false;
 	}
@@ -3107,18 +3212,101 @@ follow_single_slot_checkpoint_equal(const FollowCheckpoint *a,
 
 
 static bool
+follow_single_slot_check_origins(SingleSlotFollow *follow, uint64_t storedW,
+								 const FollowWorkerProgress *progress, bool *proved)
+{
+	FollowCheckpoint *next = &follow->checkpoint;
+	bool needIndex = false;
+	for (unsigned int k = 0; k < follow->count; k++)
+	{
+		uint64_t origin = progress[k].progress;
+		proved[k] = proved[k] || origin <= storedW ||
+					(origin > next->finishWatermark && origin <= next->finishConfirm);
+		needIndex = needIndex || (!proved[k] && origin <= next->lowWaterMark);
+	}
+
+	/* A previous finish may have moved idle origins to a peer's checkpoint. */
+	if (needIndex)
+	{
+		SpoolReader reader;
+		bool ok = spool_reader_open_before(&reader, follow->specs->paths.dir, storedW,
+										   follow->readBeforeSeq, true, UINT64_MAX) &&
+				  !reader.missingPrefix;
+		bool found = false;
+		while (ok && (ok = spool_reader_next(&reader, &found)) && found &&
+			   reader.record.endLSN <= next->lowWaterMark)
+		{
+			for (unsigned int k = 0; k < follow->count; k++)
+			{
+				proved[k] = proved[k] || progress[k].progress == reader.record.endLSN;
+			}
+		}
+		spool_reader_close(&reader);
+		if (!ok)
+		{
+			return false;
+		}
+	}
+	for (unsigned int k = 0; k < follow->count; k++)
+	{
+		if (!proved[k])
+		{
+			log_error("Refusing the work directory: worker %u origin %X/%X has "
+					  "no assignment or certified finish", k,
+					  LSN_FORMAT_ARGS(progress[k].progress));
+			return false;
+		}
+	}
+	return true;
+}
+
+
+static bool
 follow_single_slot_prepare_checkpoint(SingleSlotFollow *follow,
-									  const FollowWorkerProgress *progress)
+									  const FollowWorkerProgress *progress,
+									  bool receiving)
 {
 	StreamSpecs *specs = follow->specs;
 	FollowCheckpoint *next = &follow->checkpoint;
-	bool bootstrap = next->lowWaterMark == InvalidXLogRecPtr;
+	uint64_t storedW = next->lowWaterMark;
+	bool bootstrap = storedW == InvalidXLogRecPtr;
+	if (!follow_checkpoint_start(next, progress, follow->count))
+	{
+		return false;
+	}
 
 	uint64_t assignedSeq = 0;
-	if (!follow_checkpoint_start(next, progress, follow->count) ||
-		!dispatch_checkpoint_bound(specs->paths.dir, next->lowWaterMark,
-								   follow->count, &assignedSeq) ||
-		!follow_checkpoint_open(&follow->cursor, specs->paths.dir, next->lowWaterMark))
+	bool originAssigned[MAX_WAL_WORKERS] = { 0 };
+	if (receiving)
+	{
+		if (!dispatch_checkpoint_bound(specs->paths.dir, next->lowWaterMark,
+									   follow->count, &assignedSeq))
+		{
+			return false;
+		}
+	}
+	else
+	{
+		DatabaseCatalog readonly = { 0 };
+		PGSQL target = { 0 };
+		DispatchRunOptions options = follow_single_slot_dispatch_options(
+			follow, &readonly, &target);
+		options.readBeforeSeq = follow->readBeforeSeq;
+		options.relationEnd = follow->relationEnd;
+		bool valid = follow_single_slot_readonly(specs->sourceDB, &readonly) &&
+					 pgsql_init(&target, specs->connStrings->target_pguri,
+								PGSQL_CONN_TARGET) &&
+					 dispatch_validate_resume(&options, next->lowWaterMark, progress,
+											  &assignedSeq, originAssigned);
+		pgsql_finish(&target);
+		bool closed = catalog_close(&readonly);
+		if (!valid || !closed)
+		{
+			return false;
+		}
+	}
+	if (!follow_checkpoint_open_before(&follow->cursor, specs->paths.dir,
+									   next->lowWaterMark, follow->readBeforeSeq))
 	{
 		return false;
 	}
@@ -3128,13 +3316,20 @@ follow_single_slot_prepare_checkpoint(SingleSlotFollow *follow,
 	{
 		log_error("Refusing the work directory: the initial origins or assignment "
 				  "log do not match the sentinel start position");
+		follow_checkpoint_close(&follow->cursor);
 		return false;
 	}
 
 	bool walked = follow_checkpoint_walk(&follow->cursor, next, progress,
 										 follow->count, assignedSeq);
 	follow_checkpoint_close(&follow->cursor);
-	return walked;
+	if (!walked || !follow_checkpoint_resume_gap(specs->paths.dir, storedW, next,
+												 follow->readBeforeSeq))
+	{
+		return false;
+	}
+	return bootstrap || follow_single_slot_check_origins(follow, storedW, progress,
+														 originAssigned);
 }
 
 
@@ -3238,6 +3433,16 @@ follow_single_slot_finish(SingleSlotFollow *follow, uint64_t confirm)
 	StreamSpecs *specs = follow->specs;
 	FollowShared *shared = specs->shared;
 	uint64_t endpos = follow->endpos;
+	bool ready = false;
+	if (!sentinel_store_finish_gap(specs->sourceDB, follow->count,
+								   &follow->checkpoint, confirm, endpos, &ready))
+	{
+		return FOLLOW_ROUND_FAILED;
+	}
+	if (!ready)
+	{
+		return FOLLOW_ROUND_RESTART;
+	}
 	shared_store(&shared->finishLSN, confirm);
 
 	bool workersDone;
@@ -3371,9 +3576,12 @@ follow_single_slot_run(SingleSlotFollow *follow, bool bootstrapHeld,
 			{
 				const SpoolIndexRecord *next = follow->cursor.scannedLSN > watermark ?
 											   &follow->cursor.reader.record : NULL;
+				uint64_t certified = follow->cut <= follow->checkpoint.finishConfirm &&
+									 watermark >= follow->checkpoint.finishWatermark
+									 ? follow->cut : *priorConfirm;
 				uint64_t confirm = follow_cut_confirm(follow->cut, done,
 													  shared_load(&shared->confirmLSN),
-													  watermark, *priorConfirm, next);
+													  watermark, certified, next);
 				if (confirm == InvalidXLogRecPtr)
 				{
 					log_error("Could not prove single-slot receive through the cut");
@@ -3420,28 +3628,32 @@ follow_single_slot_run(SingleSlotFollow *follow, bool bootstrapHeld,
 }
 
 
-static FollowRound
-follow_single_slot_round(CopyDataSpec *copySpecs, StreamSpecs *specs,
-						 bool first, uint64_t *priorConfirm)
+static bool
+follow_single_slot_init(SingleSlotFollow *follow, StreamSpecs *specs, bool first)
 {
-	SingleSlotFollow follow = {
+	if (specs->walWorkers < 2 || specs->walWorkers > MAX_WAL_WORKERS)
+	{
+		return false;
+	}
+	*follow = (SingleSlotFollow) {
 		.specs = specs,
 		.count = specs->walWorkers,
+		.relationEnd = UINT64_MAX,
 		.dispatcher = { .name = "dispatch" },
 		.coordinator = { .tcp_listen = { .fd = -1 } },
 		.endposInitialized = !first
 	};
-	follow.children[0] = &specs->prefetch;
-	follow.children[1] = &follow.dispatcher;
+	follow->children[0] = &specs->prefetch;
+	follow->children[1] = &follow->dispatcher;
 	specs->prefetch.pid = -1;
 	specs->prefetch.exited = false;
 
-	for (unsigned int k = 0; k < follow.count; k++)
+	for (unsigned int k = 0; k < follow->count; k++)
 	{
-		FollowApplyWorker *worker = &follow.workers[k];
+		FollowApplyWorker *worker = &follow->workers[k];
 		worker->index = k;
 		worker->process.name = "apply";
-		follow.children[k + 2] = &worker->process;
+		follow->children[k + 2] = &worker->process;
 		int len = k == 0
 				  ? sformat(worker->origin, sizeof(worker->origin), "%s", specs->origin)
 				  : sformat(worker->origin, sizeof(worker->origin), "%s_w%u",
@@ -3449,12 +3661,50 @@ follow_single_slot_round(CopyDataSpec *copySpecs, StreamSpecs *specs,
 		if (len < 0 || (size_t) len >= sizeof(worker->origin))
 		{
 			log_error("Single-slot apply origin name is too long");
-			return FOLLOW_ROUND_FAILED;
+			return false;
 		}
 	}
+	return follow_single_slot_read_checkpoint(specs, &follow->checkpoint,
+											  &specs->sentinel);
+}
 
-	if (!follow_single_slot_read_checkpoint(specs, &follow.checkpoint,
-											&specs->sentinel) ||
+
+static bool
+follow_single_slot_settle(SingleSlotFollow *follow, FollowWorkerProgress *progress)
+{
+	while (!follow_single_slot_progress(follow, progress))
+	{
+		if (!follow_single_slot_pause(follow))
+		{
+			return false;
+		}
+	}
+	return follow_single_slot_healthy(follow);
+}
+
+
+static bool
+follow_single_slot_check_facts(StreamSpecs *specs)
+{
+	DatabaseCatalog readonly = { 0 };
+	PGSQL target = { 0 };
+	bool valid = follow_single_slot_readonly(specs->sourceDB, &readonly) &&
+				 pgsql_init(&target, specs->connStrings->target_pguri,
+							PGSQL_CONN_TARGET) &&
+				 dispatch_validate_facts(specs->paths.dir, &readonly, &target,
+										 InvalidXLogRecPtr, UINT64_MAX);
+	pgsql_finish(&target);
+	bool closed = catalog_close(&readonly);
+	return valid && closed;
+}
+
+
+static FollowRound
+follow_single_slot_round(CopyDataSpec *copySpecs, StreamSpecs *specs,
+						 bool first, uint64_t *priorConfirm)
+{
+	SingleSlotFollow follow;
+	if (!follow_single_slot_init(&follow, specs, first) ||
 		!follow_single_slot_close_catalogs(copySpecs, specs) ||
 		!catalog_create_semaphore(specs->sourceDB))
 	{
@@ -3475,7 +3725,10 @@ follow_single_slot_round(CopyDataSpec *copySpecs, StreamSpecs *specs,
 								!IS_EMPTY_STRING_BUFFER(specs->coordHost) &&
 								specs->coordPort > 0;
 	FollowRound result = FOLLOW_ROUND_FAILED;
-	if (!follow_single_slot_healthy(&follow) || !follow_single_slot_receive(&follow))
+	if ((!freshPrefetch && specs->connStrings->source_pguri != NULL &&
+		 !follow_single_slot_source(&follow)) ||
+		(freshPrefetch && !follow_single_slot_check_facts(specs)) ||
+		!follow_single_slot_healthy(&follow) || !follow_single_slot_receive(&follow))
 	{
 		goto done;
 	}
@@ -3503,16 +3756,9 @@ follow_single_slot_round(CopyDataSpec *copySpecs, StreamSpecs *specs,
 	}
 
 	FollowWorkerProgress progress[MAX_WAL_WORKERS] = { 0 };
-	while (!follow_single_slot_progress(&follow, progress))
-	{
-		if (!follow_single_slot_pause(&follow))
-		{
-			goto done;
-		}
-	}
-
 	FollowCheckpoint stored = follow.checkpoint;
-	if (!follow_single_slot_prepare_checkpoint(&follow, progress))
+	if (!follow_single_slot_settle(&follow, progress) ||
+		!follow_single_slot_prepare_checkpoint(&follow, progress, freshPrefetch))
 	{
 		goto done;
 	}
@@ -3584,6 +3830,95 @@ done:
 }
 
 
+static bool
+follow_preflight_workers(StreamSpecs *specs)
+{
+	SingleSlotFollow follow;
+	if (!follow_single_slot_init(&follow, specs, true) ||
+		!follow_single_slot_source(&follow))
+	{
+		return false;
+	}
+	specs->shared = shared_create();
+	if (specs->shared == NULL)
+	{
+		return false;
+	}
+	FollowWorkerProgress progress[MAX_WAL_WORKERS] = { 0 };
+	bool ok = follow_single_slot_workers(&follow) &&
+			  follow_single_slot_settle(&follow, progress) &&
+			  follow_single_slot_prepare_checkpoint(&follow, progress, false);
+	follow_single_slot_stop(&follow);
+	return shared_destroy(specs->shared) && ok;
+}
+
+
+/* Run before stream_init_specs opens and upgrades the writable source catalog. */
+bool
+follow_check_setup(CopyDataSpec *copySpecs, CopyDBOptions *options, bool settleWorkers)
+{
+	if (options->restart)
+	{
+		return true;
+	}
+	DatabaseCatalog readonly = { 0 };
+	DatabaseCatalog *catalog = &copySpecs->catalogs.source;
+	StreamSpecs specs = {
+		.sourceDB = &readonly, .slot = options->slot,
+		.followMode = options->followMode, .walWorkers = Max(1, options->walWorkers)
+	};
+	ReplicationSlot stored = { 0 };
+	bool raw = stream_uses_raw_spool(&specs);
+	bool parallel = settleWorkers && raw && specs.walWorkers > 1;
+	if (file_exists(catalog->dbfile))
+	{
+		bool ok = follow_single_slot_readonly(catalog, &readonly) &&
+				  copydb_check_cdc_layout(&specs) &&
+				  (!raw || follow_single_slot_setup_matches(&specs, false)) &&
+				  (!parallel || catalog_read_replication_slot(&readonly, &stored));
+		bool closed = catalog_close(&readonly);
+		if (!ok || !closed)
+		{
+			return false;
+		}
+	}
+	if (!parallel)
+	{
+		return true;
+	}
+	if (stored.lsn == InvalidXLogRecPtr)
+	{
+		PGSQL source = { 0 };
+		bool found = false;
+		uint64_t confirmed = InvalidXLogRecPtr;
+		bool ok = pgsql_init(&source, options->connStrings.source_pguri,
+							 PGSQL_CONN_SOURCE) &&
+				  pgsql_server_version(&source) &&
+				  pgsql_replication_slot_exists(&source, options->slot.slotName, &found,
+												&confirmed);
+		pgsql_finish(&source);
+		if (ok && found)
+		{
+			log_error("Refusing the work directory: retained replication slots require "
+					  "their recovery state");
+		}
+		return ok && !found;
+	}
+	ConnStrings connections = options->connStrings;
+	if (!buildReplicationURI(connections.source_pguri, &connections.logrep_pguri))
+	{
+		return false;
+	}
+	specs.sourceDB = catalog;
+	specs.paths = copySpecs->cfPaths.cdc;
+	specs.connStrings = &connections;
+	strlcpy(specs.origin, options->origin, sizeof(specs.origin));
+	bool ok = follow_preflight_workers(&specs);
+	free(connections.logrep_pguri);
+	return ok;
+}
+
+
 /* Before go, only a fresh clone may acknowledge its durably prefetched WAL. */
 bool
 follow_supervise_single_slot(CopyDataSpec *copySpecs, StreamSpecs *specs)
@@ -3591,6 +3926,8 @@ follow_supervise_single_slot(CopyDataSpec *copySpecs, StreamSpecs *specs)
 	if (!stream_uses_raw_spool(specs) || specs->walWorkers < 2 ||
 		specs->walWorkers > MAX_WAL_WORKERS || specs->shared != NULL ||
 		specs->sourceDB == NULL || specs->connStrings == NULL ||
+		(specs->prefetch.command == follow_start_prefetch &&
+		 specs->connStrings->source_pguri == NULL) ||
 		IS_EMPTY_STRING_BUFFER(specs->origin) || specs->prefetch.command == NULL)
 	{
 		log_error("Invalid single-slot follow setup");

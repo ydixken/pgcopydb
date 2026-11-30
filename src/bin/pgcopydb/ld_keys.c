@@ -15,6 +15,8 @@ typedef struct DispatchKeyRelation
 	uint64_t recordOffset;
 	uint64_t tableTxn;
 	size_t tableOffset;
+	bool classified;
+	bool uncertain;
 	UT_hash_handle hh;
 } DispatchKeyRelation;
 
@@ -82,6 +84,43 @@ dispatch_keys_close(DispatchKeyExtractor *extractor)
 }
 
 
+static DispatchKeyRelation *
+keys_add_relation(DispatchKeyExtractor *extractor, uint32_t oid, uint64_t offset)
+{
+	DispatchKeyRelation *state = (DispatchKeyRelation *) calloc(1, sizeof(*state));
+	if (state == NULL)
+	{
+		log_error(ALLOCATION_FAILED_ERROR);
+		return NULL;
+	}
+	state->oid = oid;
+	state->recordOffset = offset;
+	HASH_ADD_INT(extractor->relations, oid, state);
+	return state;
+}
+
+
+/* Seed definitions at W without classifying or storing facts for them. */
+bool
+dispatch_keys_seed(DispatchKeyExtractor *extractor, uint32_t oid, uint64_t offset,
+				   bool uncertain)
+{
+	DispatchKeyRelation *state = NULL;
+	HASH_FIND_INT(extractor->relations, &oid, state);
+	if (state == NULL)
+	{
+		state = keys_add_relation(extractor, oid, offset);
+		if (state == NULL)
+		{
+			return false;
+		}
+	}
+	state->recordOffset = offset;
+	state->uncertain = uncertain;
+	return true;
+}
+
+
 /* Resolve class again only when the wire definition used by DML changes. */
 static bool
 keys_relation(DispatchKeyExtractor *extractor, const SpoolRelationCursor *log,
@@ -90,12 +129,14 @@ keys_relation(DispatchKeyExtractor *extractor, const SpoolRelationCursor *log,
 	HASH_FIND_INT(extractor->relations, &rel->relOid, *state);
 	*changed = false;
 
-	if (*state != NULL && (*state)->recordOffset == rel->spoolRecordOffset)
+	if (*state != NULL && (*state)->classified &&
+		(*state)->recordOffset == rel->spoolRecordOffset)
 	{
 		return true;
 	}
 
-	if (*state != NULL)
+	if (*state != NULL && !(*state)->uncertain &&
+		(*state)->recordOffset != rel->spoolRecordOffset)
 	{
 		uint64_t before = (*state)->recordOffset;
 		uint64_t after = rel->spoolRecordOffset;
@@ -114,12 +155,6 @@ keys_relation(DispatchKeyExtractor *extractor, const SpoolRelationCursor *log,
 
 		*changed = oldRecord.length != newRecord.length ||
 				   memcmp(oldRecord.message, newRecord.message, oldRecord.length) != 0;
-
-		if (!*changed)
-		{
-			(*state)->recordOffset = after;
-			return true;
-		}
 	}
 
 	RelationClass class;
@@ -131,19 +166,18 @@ keys_relation(DispatchKeyExtractor *extractor, const SpoolRelationCursor *log,
 
 	if (*state == NULL)
 	{
-		*state = (DispatchKeyRelation *) calloc(1, sizeof(DispatchKeyRelation));
+		*state = keys_add_relation(extractor, rel->relOid, rel->spoolRecordOffset);
 		if (*state == NULL)
 		{
-			log_error(ALLOCATION_FAILED_ERROR);
 			return false;
 		}
-
-		(*state)->oid = rel->relOid;
-		HASH_ADD_INT(extractor->relations, oid, *state);
 	}
 
 	(*state)->class = class;
 	(*state)->recordOffset = rel->spoolRecordOffset;
+	(*state)->classified = true;
+	*changed = *changed || (*state)->uncertain;
+	(*state)->uncertain = false;
 	return true;
 }
 

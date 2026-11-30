@@ -1,0 +1,16 @@
+# check: rebuild blocks normal work behind the pending barrier
+--- a/src/bin/pgcopydb/ld_dispatch.c
++++ b/src/bin/pgcopydb/ld_dispatch.c
+@@ -1538,11 +1538,11 @@
+ 	uint64_t workerEnd[MAX_WAL_WORKERS] = { 0 };
+ 	for (unsigned int worker = 0; worker < options->workerCount; worker++)
+ 	{
+ 		workerEnd[worker] = recovery->workerEnd[worker];
+ 	}
+-	unsigned int barrierWorker = recovery->barrierWorker;
++	unsigned int barrierWorker = options->workerCount;
+ 
+ 	while (!dispatch_stopping(state))
+ 	{
+ 		bool available;
+ 		uint64_t durable = shared_load(&options->shared->durableSeq);

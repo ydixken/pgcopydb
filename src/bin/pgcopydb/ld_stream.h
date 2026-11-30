@@ -20,6 +20,9 @@
 #include "ld_shared.h"
 #include "ld_spool.h"
 
+/* A high-traffic table name contains a dot, so it cannot equal the mode tag. */
+#define FOLLOW_MODE_PERFORMANCE_TAG "performance"
+
 #define OUTPUT_BEGIN "BEGIN; -- "
 #define OUTPUT_COMMIT "COMMIT; -- "
 #define OUTPUT_ROLLBACK "ROLLBACK; -- "
@@ -1031,6 +1034,10 @@ bool stream_replay_reached_endpos(StreamSpecs *specs,
 bool follow_export_snapshot(CopyDataSpec *copySpecs, StreamSpecs *streamSpecs);
 bool copydb_cdc_layout_mode(StreamSpecs *specs, bool *recorded, bool *tagged);
 bool copydb_check_cdc_layout(StreamSpecs *specs);
+bool follow_check_setup(CopyDataSpec *copySpecs, CopyDBOptions *options,
+						bool settleWorkers);
+bool copydb_check_reused_wal_workers(CopyDataSpec *copySpecs, StreamSpecs *specs,
+									 ReplicationSlot *slot);
 bool follow_setup_databases(CopyDataSpec *copySpecs, StreamSpecs *streamSpecs);
 bool follow_reset_sequences(CopyDataSpec *copySpecs, StreamSpecs *streamSpecs);
 bool follow_restore_fkeys(CopyDataSpec *copySpecs, StreamSpecs *streamSpecs,
@@ -1050,6 +1057,9 @@ bool follow_single_slot_read_checkpoint(StreamSpecs *specs,
 										CopyDBSentinel *sentinel);
 bool sentinel_get_checkpoint(DatabaseCatalog *catalog, unsigned int workerCount,
 							 FollowCheckpoint *checkpoint);
+bool sentinel_store_finish_gap(DatabaseCatalog *catalog, unsigned int workerCount,
+							   FollowCheckpoint *checkpoint, uint64_t confirm,
+							   uint64_t expectedEndpos, bool *ready);
 bool sentinel_store_checkpoint(DatabaseCatalog *catalog, unsigned int workerCount,
 							   const FollowCheckpoint *checkpoint, bool *stored);
 

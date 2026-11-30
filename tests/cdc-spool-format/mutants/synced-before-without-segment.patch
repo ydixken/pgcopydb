@@ -3,7 +3,7 @@ Apply from the repository root with git apply, and never commit it applied.
 
 --- a/src/bin/pgcopydb/ld_spool.c
 +++ b/src/bin/pgcopydb/ld_spool.c
-@@ -2261,7 +2261,7 @@
+@@ -2819,7 +2819,7 @@
  		start->header = start->last.header;
  	}
  
@@ -11,4 +11,4 @@ Apply from the repository root with git apply, and never commit it applied.
 +	if (start->removed)
  	{
  		if (!spool_tail_read(&start->before, dirname, before,
- 							 spool_listed(indexes, before)) ||
+ 							 spool_listed(indexes, before), readOnly) ||

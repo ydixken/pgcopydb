@@ -620,6 +620,10 @@ static void
 clone_and_follow(CopyDataSpec *copySpecs)
 {
 	StreamSpecs streamSpecs = { 0 };
+	if (!follow_check_setup(copySpecs, &copyDBoptions, true))
+	{
+		exit(EXIT_CODE_BAD_STATE);
+	}
 
 	/*
 	 * Refrain from logging SQL statements in the apply module, because they
@@ -675,13 +679,6 @@ clone_and_follow(CopyDataSpec *copySpecs)
 			/* errors have already been logged */
 			exit(EXIT_CODE_INTERNAL_ERROR);
 		}
-	}
-
-	/* before the snapshot, the slot and the schema fetch write anything */
-	if (!copydb_check_cdc_layout(&streamSpecs))
-	{
-		/* errors have already been logged */
-		exit(EXIT_CODE_BAD_STATE);
 	}
 
 	/*
@@ -884,6 +881,10 @@ cli_follow(int argc, char **argv)
 	}
 
 	(void) cli_copy_prepare_specs(&copySpecs, DATA_SECTION_ALL);
+	if (!follow_check_setup(&copySpecs, &copyDBoptions, true))
+	{
+		exit(EXIT_CODE_BAD_STATE);
+	}
 
 	/*
 	 * Refrain from logging SQL statements in the apply module, because they
@@ -924,12 +925,6 @@ cli_follow(int argc, char **argv)
 	specs.coordPort = copyDBoptions.port;
 	specs.walWorkers = copySpecs.walWorkers;
 	specs.followMode = copySpecs.followMode;
-
-	if (!copydb_check_cdc_layout(&specs))
-	{
-		/* errors have already been logged */
-		exit(EXIT_CODE_BAD_STATE);
-	}
 
 	/*
 	 * First create/export a snapshot for the whole clone --follow operations.

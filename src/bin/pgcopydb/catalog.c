@@ -50,6 +50,14 @@
 	"oid integer primary key, fact text not null, class integer not null, " \
 	"record_offset integer not null check(record_offset >= 0))"
 
+#define CDC_TARGET_FACT_REVISION_DDL \
+	"create table if not exists cdc_target_fact_revision(" \
+	"oid integer not null, fact text not null, class integer not null, " \
+	"record_offset integer not null check(record_offset >= 0), " \
+	"first_end text not null check(length(first_end) = 16 and " \
+	"first_end not glob '*[^0-9A-F]*'), " \
+	"primary key(oid, record_offset)) without rowid"
+
 /*
  * pgcopydb catalog cache is a SQLite database with the following schema.
  *
@@ -234,7 +242,7 @@ static char *sourceDBcreateTableDDLs[] = {
 	"  id integer primary key check (id = 1), "
 	"  startpos pg_lsn, endpos pg_lsn, apply bool, "
 	"  write_lsn pg_lsn, flush_lsn pg_lsn, "
-	"  replay_lsn pg_lsn, required_origins blob)",
+	"  replay_lsn pg_lsn, required_origins blob, finish_gap blob)",
 
 	"create table cdc_files("
 	"  id integer primary key, filename text unique, timeline integer, "
@@ -301,6 +309,7 @@ static char *sourceDBcreateTableDDLs[] = {
 	WAL_WORKER_SETUP_DDL,
 	WAL_WORKER_TABLE_DDL,
 	CDC_TARGET_FACTS_DDL,
+	CDC_TARGET_FACT_REVISION_DDL,
 
 	/* All indexes other than s_i_tableoid / s_c_indexoid stay here so they are
 	 * created on empty tables and enforce uniqueness during data load. */
@@ -1697,6 +1706,7 @@ catalog_upgrade_schema(DatabaseCatalog *catalog)
 	columns[] = {
 		{ "s_index", "isreplident", "bool default false" },
 		{ "sentinel", "required_origins", "blob" },
+		{ "sentinel", "finish_gap", "blob" },
 		{ "s_table_chksum", "status", "text" },
 		{ "s_table_chksum", "error", "text" },
 		{ "s_table_chksum", "start_time_epoch", "integer" },
@@ -1781,7 +1791,8 @@ catalog_upgrade_schema(DatabaseCatalog *catalog)
 	if (catalog->type == DATABASE_CATALOG_TYPE_SOURCE &&
 		(!catalog_execute(catalog, WAL_WORKER_SETUP_DDL) ||
 		 !catalog_execute(catalog, WAL_WORKER_TABLE_DDL) ||
-		 !catalog_execute(catalog, CDC_TARGET_FACTS_DDL)))
+		 !catalog_execute(catalog, CDC_TARGET_FACTS_DDL) ||
+		 !catalog_execute(catalog, CDC_TARGET_FACT_REVISION_DDL)))
 	{
 		/* errors have already been logged */
 		(void) semaphore_unlock(&(catalog->sema));
@@ -3307,6 +3318,31 @@ catalog_read_wal_worker_setup(DatabaseCatalog *catalog,
 	{
 		/* errors have already been logged */
 		return false;
+	}
+
+	/* Pre-worker catalogs count as untagged before a writable open upgrades them. */
+	if (sqlite3_db_readonly(db, "main") == 1)
+	{
+		SQLiteQuery schema = { 0 };
+		const char *check = "select 1 from sqlite_master where type = 'table' "
+							"and name = 'wal_worker_setup'";
+		bool checked = catalog_sql_prepare(db, check, &schema);
+		if (checked)
+		{
+			int rc = catalog_sql_step(&schema);
+			checked = catalog_sql_finalize(&schema);
+			if (rc == SQLITE_DONE && checked)
+			{
+				(void) semaphore_unlock(&(catalog->sema));
+				return true;
+			}
+			checked = checked && rc == SQLITE_ROW;
+		}
+		if (!checked)
+		{
+			(void) semaphore_unlock(&(catalog->sema));
+			return false;
+		}
 	}
 
 	if (!catalog_sql_prepare(db, sql, &query))

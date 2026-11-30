@@ -3,7 +3,7 @@ Apply from the repository root with git apply, and never commit it applied.
 
 --- a/src/bin/pgcopydb/ld_spool.c
 +++ b/src/bin/pgcopydb/ld_spool.c
-@@ -2743,7 +2743,7 @@
+@@ -3795,7 +3795,7 @@
  		if (!closed)
  		{
  			/* receive creates a later segment only after it wrote the record */
@@ -12,12 +12,12 @@ Apply from the repository root with git apply, and never commit it applied.
  			{
  				log_error("Spool directory \"%s\" holds no index record of "
  						  "sequence number %" PRIu64 ", and segment %016" PRIX64
-@@ -2758,7 +2758,7 @@
+@@ -3813,7 +3813,7 @@
  			}
  
  			/* with one, read again: receive may have written it since the read */
 -			if (later <= reader->nextSeq)
 +			if (later < reader->nextSeq)
  			{
- 				return true;
- 			}
+ 				if (reader->readBeforeSeq > 0)
+ 				{

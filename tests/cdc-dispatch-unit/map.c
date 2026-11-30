@@ -176,8 +176,8 @@ test_replay(DispatchKeys *keys)
 	for (size_t i = 0; i < sizeof(maps) / sizeof(maps[0]); i++)
 	{
 		const DispatchMap *map = maps[i];
-		check(map->count == 4 &&
-			  is_writer(map, 2, false, 4, 40, 0) && is_writer(map, 21, true, 2, 20, 0) &&
+		check(map->count == 4, "rebuild keeps only the keys of uncommitted assignments");
+		check(is_writer(map, 2, false, 4, 40, 0) && is_writer(map, 21, true, 2, 20, 0) &&
 			  is_writer(map, 5, false, 5, 50, 1) && is_writer(map, 51, true, 5, 50, 1),
 			  "replay and live dispatch agree on every pending writer");
 		check(map->workers[0].head != NULL && map->workers[0].head->seq == 2 &&

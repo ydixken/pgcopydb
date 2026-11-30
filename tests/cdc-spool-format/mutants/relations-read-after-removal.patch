@@ -3,7 +3,7 @@ Apply from the repository root with git apply, and never commit it applied.
 
 --- a/src/bin/pgcopydb/ld_spool.c
 +++ b/src/bin/pgcopydb/ld_spool.c
-@@ -2176,6 +2176,7 @@
+@@ -2633,6 +2633,7 @@
  	SpoolTail *tail;            /* where the writer appends, or NULL */
  	SpoolHeader header;         /* of the segment created when tail is NULL */
  	SpoolRelations relations;
@@ -11,27 +11,27 @@ Apply from the repository root with git apply, and never commit it applied.
  } SpoolStart;
  
  
-@@ -2305,8 +2306,9 @@
+@@ -2863,8 +2864,10 @@
  	uint64_t synced = start->removed ? start->before.last.relationLogEnd :
  					  start->last.last.relationLogEnd;
  
--	if ((start->tail != NULL && !spool_tail_check(start->tail)) ||
--		!spool_relations_read(&start->relations, dirname, synced))
 +	start->synced = synced;
 +
-+	if (start->tail != NULL && !spool_tail_check(start->tail))
+ 	if ((start->tail != NULL && !spool_tail_check(start->tail)) ||
+-		!spool_relations_read(&start->relations, dirname, synced, readOnly))
++		(readOnly && !spool_relations_read(&start->relations, dirname, synced, readOnly)))
  	{
  		return false;
  	}
-@@ -2365,6 +2367,11 @@
- 	if (start->removed &&
- 		(!unlink_file(start->last.index) || !unlink_file(start->last.segment.filename) ||
- 		 !spool_sync_directory(dirname)))
+@@ -3018,6 +3021,11 @@
+ 		return false;
+ 	}
+ 
++	if (!spool_relations_read(&start->relations, dirname, start->synced, false))
 +	{
 +		return false;
 +	}
 +
-+	if (!spool_relations_read(&start->relations, dirname, start->synced))
+ 	if (start->tail == NULL)
  	{
- 		return false;
- 	}
+ 		return spool_writer_create(writer, dirname, &start->header, maxSegmentSize);

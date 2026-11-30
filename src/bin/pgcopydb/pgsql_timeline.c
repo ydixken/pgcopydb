@@ -37,7 +37,7 @@ static bool register_timeline_hook(void *ctx, char *line);
 /*
  * pgsql_identify_system connects to the given pgsql client and issue the
  * replication command IDENTIFY_SYSTEM. The pgsql connection string should
- * contain the 'replication=1' parameter.
+ * contain the 'replication=1' parameter. A NULL path skips timeline history.
  */
 bool
 pgsql_identify_system(PGSQL *pgsql, IdentifySystem *system, char *cdcPathDir)
@@ -92,7 +92,7 @@ pgsql_identify_system(PGSQL *pgsql, IdentifySystem *system, char *cdcPathDir)
 	}
 
 	/* while at it, we also run the TIMELINE_HISTORY command */
-	if (system->timeline > 1)
+	if (system->timeline > 1 && cdcPathDir != NULL)
 	{
 		TimelineHistoryResult hContext = { 0 };
 

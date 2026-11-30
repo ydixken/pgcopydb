@@ -2,15 +2,15 @@ Mutant: a start takes a torn header on the segment after a leftover for a positi
 Apply from the repository root with git apply, and never commit it applied.
 
 diff --git a/src/bin/pgcopydb/ld_spool.c b/src/bin/pgcopydb/ld_spool.c
-index a798b76..f10e070 100644
+index 4e18b42..0542994 100644
 --- a/src/bin/pgcopydb/ld_spool.c
 +++ b/src/bin/pgcopydb/ld_spool.c
-@@ -2258,7 +2258,7 @@ spool_leftover_under_w(const char *dirname, PQExpBuffer segments,
+@@ -2698,7 +2698,7 @@
  	}
  
  	/* without that header, where the leftover ends is unknown */
--	if (!headed)
-+	if (false)
+-	if (!headed || header.firstSeq != after)
++	if (headed && header.firstSeq != after)
  	{
  		log_error("Spool file \"%s\" has no valid header, and the segment "
  				  "before it has no index file",
