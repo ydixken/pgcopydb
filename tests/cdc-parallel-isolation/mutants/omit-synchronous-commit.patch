@@ -1,0 +1,12 @@
+# case: parallel
+# check: worker inherited sync_commit
+--- a/src/bin/pgcopydb/ld_apply.c
++++ b/src/bin/pgcopydb/ld_apply.c
+@@ -71,7 +71,6 @@
+  */
+ static GUC applySpoolSettings[] = {
+ 	COMMON_GUC_SETTINGS,
+-	{ "synchronous_commit", "on" },
+ 	{ "session_replication_role", "'replica'" },
+ 	{ "row_security", "off" },
+ 	{ "default_transaction_isolation", "'read committed'" },

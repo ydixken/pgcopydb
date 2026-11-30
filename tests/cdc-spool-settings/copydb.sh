@@ -9,6 +9,10 @@
 
 set -euo pipefail
 
+if [[ -n ${PGCOPYDB_TEST_BINARY_DIR:-} ]]; then
+    export PATH="${PGCOPYDB_TEST_BINARY_DIR}:${PATH}"
+fi
+
 fail() { echo "FAIL: $*" >&2; exit 1; }
 src() { timeout 60s psql -AtqX -v ON_ERROR_STOP=1 -d "${PGCOPYDB_SOURCE_PGURI}" -c "$1"; }
 tgt() { timeout 60s psql -AtqX -v ON_ERROR_STOP=1 -d "${PGCOPYDB_TARGET_PGURI}" -c "$1"; }
@@ -55,7 +59,7 @@ written_past() {
 }
 
 walsender() { src "select coalesce(active_pid, 0) from pg_replication_slots where slot_name = 'pgcopydb'"; }
-other_walsender() { local p; p=$(walsender); test "${p}" != 0 && test "${p}" != "$1"; }
+other_walsender() { local p; p=$(walsender); [[ ${p} =~ ^[1-9][0-9]*$ && ${p} != "$1" ]]; }
 
 # receive <tag>: stream receive in its own session group, in the background
 receive() {
@@ -173,11 +177,91 @@ run_case() {
     echo "PASS [${mode}]"
 }
 
+run_parallel() {
+    local worker sender seq2 end want got
+    local label=parallel
+    TMPDIR=$(mktemp -d /tmp/spool-settings-parallel.XXXXXX)
+    export TMPDIR PGCOPYDB_FOLLOW_MODE=performance
+    export XDG_DATA_HOME="${TMPDIR}/cdc"
+    local dir="${TMPDIR}/db" file="${TMPDIR}/assignments"
+    src 'create database g16_spool_settings'
+    tgt 'create database g16_spool_settings'
+    export PGCOPYDB_SOURCE_PGURI="${PGCOPYDB_SOURCE_PGURI%/*}/g16_spool_settings"
+    export PGCOPYDB_TARGET_PGURI="${PGCOPYDB_TARGET_PGURI%/*}/g16_spool_settings"
+    src "alter role current_user set timezone='UTC'"
+    src "alter role current_user set bytea_output='hex'"
+    src 'create table s(ts timestamptz, b bytea, v integer, primary key(ts,b))'
+    # A bytea identity serializes the table. The timestamp-only identity tests row-key dispatch.
+    src 'create table witness(ts timestamptz primary key, v integer)'
+    setsid pgcopydb clone --follow --verbose --wal-workers 2 --dir "${dir}" >"${TMPDIR}/parallel.log" 2>&1 &
+    receive_pid=$!
+    until_true 90 'parallel dispatcher did not start' grep -q 'Started single-slot dispatch process' "${TMPDIR}/parallel.log"
+    worker=$(pgrep -f '^pgcopydb: follow apply 0( |$)') || fail 'missing first apply worker'
+    kill -STOP "${worker}"
+    is_stopped() { [[ $(ps -o stat= -p "${worker}") == *T* ]]; }
+    until_true 5 'first apply worker did not stop' is_stopped
+    src "begin; insert into s values ('2026-03-04 05:06:07+00','\\x0102',1);
+         insert into witness select ts,v from s; commit"
+    assigned_bytes() {
+        local segments=("${dir}"/cdc/*.asg)
+        [[ -f ${segments[0]} ]] && cat "${segments[@]}" >"${file}" && [[ $(wc -c < "${file}") -ge $1 ]]
+    }
+    until_true 60 'first insert was not assigned' assigned_bytes 27
+    [[ $(od -An -tu1 -j 16 -N 1 "${file}" | xargs) == 0 && $(tgt 'select count(*) from s') == 0 ]] ||
+        fail 'paused worker did not own the unapplied insert'
+
+    src "alter database g16_spool_settings set timezone='America/New_York'"
+    src "alter database g16_spool_settings set bytea_output='escape'"
+    src "alter role current_user set timezone='America/New_York'"
+    src "alter role current_user set bytea_output='escape'"
+    [[ $(src 'show timezone') == 'America/New_York' && $(src 'show bytea_output') == escape ]] ||
+        fail 'new source connections did not inherit the alternate key formats'
+    sender=$(walsender)
+    [[ ${sender} =~ ^[1-9][0-9]*$ ]] || fail 'no original walsender'
+    src "select pg_terminate_backend(${sender})" >/dev/null
+    until_true 60 'walsender did not reconnect under the new defaults' other_walsender "${sender}"
+    src 'update witness set v=2'
+    until_true 60 'timestamp-key update was not assigned' assigned_bytes 54
+    src 'update s set v=2'
+    until_true 60 'composite-key update was not assigned' assigned_bytes 81
+    grep -qF 'Target relation "public"."witness" is keyed' "${TMPDIR}/parallel.log" ||
+        fail 'timestamp-only witness did not use row keys'
+    seq2=$(od -An -tu1 -j 43 -N 1 "${file}" | xargs)
+    [[ ${seq2} == 0 || ${seq2} == 1 ]] || fail 'invalid second worker assignment'
+    timeout 30s pgcopydb stream apply --target - --dir "${dir}" \
+        >"${TMPDIR}/parallel.sql" 2>"${TMPDIR}/printer.log"
+    grep '^EXECUTE ' "${TMPDIR}/parallel.sql" >"${TMPDIR}/parallel-params.sql" || fail 'missing decoded key values'
+    cat "${TMPDIR}/parallel-params.sql"
+    echo "INSERT worker 0, timestamp-key UPDATE worker ${seq2}"
+    if [[ ${seq2} == 1 ]]; then
+        # If the key changed, the peer can run the UPDATE before worker zero's INSERT.
+        local floor
+        floor=$(tgt "select pg_replication_origin_progress('pgcopydb',true)")
+        peer_ahead() {
+            [[ $(tgt "select pg_replication_origin_progress('pgcopydb_w1',true) > '${floor}'::pg_lsn") == t ]]
+        }
+        until_true 30 'second worker did not apply before the paused insert' peer_ahead
+    fi
+    kill -CONT "${worker}"
+    end=$(src 'select pg_current_wal_flush_lsn()')
+    pgcopydb stream sentinel set endpos --dir "${dir}" "${end}"
+    wait_receive "${label}" 120
+    want=$(src "select extract(epoch from ts),encode(b,'hex'),s.v,witness.v from s join witness using(ts)")
+    got=$(tgt "select extract(epoch from ts),encode(b,'hex'),s.v,witness.v from s join witness using(ts)")
+    [[ -n ${want} && ${want} == "${got}" ]] || fail 'paused-worker replay differs after reconnect'
+    # The checksum workers serialize values as text. Give both databases the same formats.
+    PGOPTIONS='-c TimeZone=UTC -c bytea_output=hex' pgcopydb compare data --dir "${TMPDIR}/compare" \
+        >"${TMPDIR}/compare.log" 2>&1
+    pgcopydb stream cleanup --dir "${dir}"
+    echo 'PASS: paused-worker replay after reconnect'
+}
+
 pgcopydb ping
 
 for c in ${CASE:-all}; do
     case "${c}" in
-        all) run_case sqlite; run_case performance ;;
+        all) (run_parallel); run_case sqlite; run_case performance ;;
+        parallel) run_parallel ;;
         sqlite|performance) run_case "${c}" ;;
         *) fail "unknown case ${c}" ;;
     esac

@@ -1,0 +1,22 @@
+# case: parallel
+# check: worker inherited isolation
+--- a/src/bin/pgcopydb/ld_apply.c
++++ b/src/bin/pgcopydb/ld_apply.c
+@@ -762,7 +762,7 @@
+ static bool
+ stream_apply_spool_group_open(StreamApplyContext *context)
+ {
+-	if (!stream_apply_group_open(context, NULL))
++	if (!stream_apply_group_open(context, context->parallelWorker ? applySpoolSettings : NULL))
+ 	{
+ 		/* errors have already been logged */
+ 		return false;
+@@ -4874,7 +4874,7 @@
+ 		return false;
+ 	}
+ 
+-	if (!pgsql_set_gucs(applyPgConn, applySpoolSettings))
++	if (!context->parallelWorker && !pgsql_set_gucs(applyPgConn, applySpoolSettings))
+ 	{
+ 		/* errors have already been logged */
+ 		return false;

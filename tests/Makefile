@@ -23,7 +23,7 @@ all: pagila pagila-multi-steps blobs unit filtering extensions \
 	 cdc-perf-workers-resume cdc-perf-workers-idle \
 	 cdc-spool-settings cdc-spool-resend cdc-spool-relation \
 	 cdc-follow-mode cdc-layout-refusal \
-	 cdc-parallel-barrier cdc-parallel-unique \
+	 cdc-parallel-barrier cdc-parallel-unique cdc-parallel-endpos \
 	 cdc-parallel-differential \
 	 follow-wal2json follow-9.6 follow-data-only \
 	 follow-pgoutput follow-filtering follow-resume-snapshot \
@@ -207,7 +207,7 @@ cdc-spool-relation: build
 cdc-parallel-differential: build
 	$(MAKE) -C $@
 
-cdc-parallel-barrier cdc-parallel-unique: build
+cdc-parallel-barrier cdc-parallel-unique cdc-parallel-endpos: build
 	$(MAKE) -C $@
 
 cdc-parallel-isolation: build
@@ -383,7 +383,7 @@ clean-images:
 .PHONY: cdc-origin-source-performance cdc-spool-resend cdc-spool-relation
 .PHONY: cdc-wal-workers-idle wal-workers-assign cdc-spool-format
 .PHONY: cdc-parallel-differential cdc-parallel-isolation
-.PHONY: cdc-parallel-barrier cdc-parallel-unique
+.PHONY: cdc-parallel-barrier cdc-parallel-unique cdc-parallel-endpos
 .PHONY: follow-wal2json follow-9.6 follow-resume-snapshot orphaned-target-backend split-table-resume
 .PHONY: cdc-pgoutput-performance cdc-low-level-performance cdc-filtering-pgoutput-performance
 .PHONY: cdc-replica-identity-full-performance cdc-truncate-multi-performance cdc-receive-drain-error-performance

@@ -7,6 +7,17 @@
 
 set -euo pipefail
 
+if [[ -n ${PGCOPYDB_TEST_BINARY_DIR:-} ]]; then
+    export PATH="${PGCOPYDB_TEST_BINARY_DIR}:${PATH}"
+fi
+
+case ${CASE:-all} in
+    parallel) exec bash "$(dirname "$0")/parallel.sh" ;;
+    all) bash "$(dirname "$0")/parallel.sh" ;;
+    single) ;;
+    *) echo "Unknown isolation case ${CASE}" >&2; exit 1 ;;
+esac
+
 TMPDIR=$(mktemp -d /tmp/pgcopydb-parallel-isolation.XXXXXX)
 export TMPDIR
 export XDG_DATA_HOME=${TMPDIR}/cdc

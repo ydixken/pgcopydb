@@ -604,3 +604,5 @@ Run `CASE=setup make tests/cdc-wal-workers-resume` to select only the setup case
 `make tests/cdc-follow-mode` and `make tests/cdc-layout-refusal` cover option handling and mode compatibility with the current binary.
 The parallel barrier and uniqueness suites run their real cases followed by each declared mutant in a fresh Compose project state.
 Set `CASE` to a real case or a patch basename to run it alone. Each mutant must exit 1 at the assertion declared in its patch.
+Use `# min-pg: N` when the control requires a feature added in PostgreSQL N.
+Earlier majors report that control as N/A.

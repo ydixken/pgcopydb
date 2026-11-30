@@ -1,0 +1,12 @@
+# case: parallel
+# check: worker inherited idle_in_txn
+--- a/src/bin/pgcopydb/ld_apply.c
++++ b/src/bin/pgcopydb/ld_apply.c
+@@ -76,7 +76,6 @@
+ 	{ "row_security", "off" },
+ 	{ "default_transaction_isolation", "'read committed'" },
+ 	{ "lock_timeout", "0" },
+-	{ "idle_in_transaction_session_timeout", "0" },
+ 	{ NULL, NULL },
+ };
+ 

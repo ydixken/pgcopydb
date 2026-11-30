@@ -1,0 +1,12 @@
+# case: idle-origin
+# check: idle origin did not durably reach confirm
+--- a/src/bin/pgcopydb/ld_apply.c
++++ b/src/bin/pgcopydb/ld_apply.c
+@@ -1615,7 +1615,6 @@
+ 		if (!pgsql_timestamptz_to_string(feGetCurrentTimestamp(),
+ 										 timestamp, sizeof(timestamp)) ||
+ 			!pgsql_begin(applyPgConn) ||
+-			!pgsql_execute(applyPgConn, "SELECT txid_current()") ||
+ 			!worker_can_finish(worker) ||
+ 			!stream_apply_commit(context, finishLSN, timestamp))
+ 		{

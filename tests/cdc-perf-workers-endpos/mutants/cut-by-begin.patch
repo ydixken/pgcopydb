@@ -1,0 +1,13 @@
+# case: interleaved
+# check: transaction committing above the cut reached the target
+--- a/src/bin/pgcopydb/ld_apply.c
++++ b/src/bin/pgcopydb/ld_apply.c
+@@ -1701,7 +1701,7 @@
+ 			.holdGeneration = shared_load(&shared->holdGeneration),
+ 			.acknowledgedHold = shared_load(&worker->progress->holdGeneration),
+ 			.seq = worker->assignment.seq,
+-			.endLSN = worker->assignment.endLSN,
++			.endLSN = worker->reader.record.finalLSN,
+ 			.origin = context->previousLSN,
+ 			.want = shared_load(&worker->progress->want),
+ 			.lastSent = context->groupCursorLSN,

@@ -1,0 +1,61 @@
+services:
+  source:
+    image: postgres:${PGVERSION:-16}
+    env_file:
+      - ../postgres.env
+    command: ["postgres", "-c", "wal_level=logical"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U $$POSTGRES_USER"]
+      interval: 1s
+      timeout: 3s
+      retries: 30
+
+  target:
+    image: postgres:${PGVERSION:-16}
+    env_file:
+      - ../postgres.env
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U $$POSTGRES_USER"]
+      interval: 1s
+      timeout: 3s
+      retries: 30
+
+  test:
+    image: cdc-parallel-endpos
+    build: .
+    cap_add:
+      - SYS_PTRACE
+    env_file:
+      - ../uris.env
+    environment:
+      PGSSLMODE: disable
+      PGCOPYDB_FOLLOW_MODE: performance
+      PGCOPYDB_OUTPUT_PLUGIN: pgoutput
+      PGCOPYDB_TABLE_JOBS: 2
+      PGCOPYDB_INDEX_JOBS: 2
+      CASE: ${CASE:-all}
+      PGCOPYDB_TEST_BINARY_DIR:
+    volumes:
+      - mutant-artifacts:/mutants:ro
+    depends_on:
+      source:
+        condition: service_healthy
+      target:
+        condition: service_healthy
+
+  mutants:
+    build:
+      context: ../..
+      target: build
+      args:
+        PGVERSION: ${PGVERSION:-16}
+    command: [bash, /usr/src/pgcopydb/tests/build-mutants.sh, cdc-parallel-endpos]
+    environment:
+      PGCOPYDB_TEST_MUTANT:
+    volumes:
+      - mutant-artifacts:/mutants
+
+volumes:
+  mutant-artifacts:
+    external: true
+    name: ${PGCOPYDB_TEST_MUTANT_VOLUME:?}

@@ -1,0 +1,17 @@
+# case: checkpoint
+# check: W is persisted before the first barrier executes
+--- a/src/bin/pgcopydb/follow.c
++++ b/src/bin/pgcopydb/follow.c
+@@ -3352,6 +3352,12 @@
+ 		return FOLLOW_CHECKPOINT_FAILED;
+ 	}
+ 
++	if (stored->lowWaterMark == InvalidXLogRecPtr)
++	{
++		INSTR_TIME_SET_CURRENT(follow->lastStore);
++		return pipeline_state_start(specs->sourceDB, "apply", next->lowWaterMark) ?
++			   FOLLOW_CHECKPOINT_READY : FOLLOW_CHECKPOINT_FAILED;
++	}
+ 	bool saved = false;
+ 	if (!sentinel_store_checkpoint(specs->sourceDB, follow->count, next, &saved))
+ 	{

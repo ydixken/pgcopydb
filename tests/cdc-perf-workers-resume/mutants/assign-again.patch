@@ -1,0 +1,15 @@
+# case: assignment
+# check: resumed worker replayed the already committed row
+--- a/src/bin/pgcopydb/ld_apply.c
++++ b/src/bin/pgcopydb/ld_apply.c
+@@ -1457,6 +1457,10 @@
+ 			log_error("Invalid worker in wait for transaction %" PRIu64, expected);
+ 			return false;
+ 		}
++	}
++	if (worker->specs->sentinel.replay_lsn > worker->specs->slot.lsn)
++	{
++		assignment->worker = (expected - 1) % worker->specs->walWorkers;
+ 	}
+ 	worker->hasRecord = true;
+ 	return true;

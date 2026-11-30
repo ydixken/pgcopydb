@@ -1,0 +1,13 @@
+# case: parallel
+# check: both worker backends must show activity within 15 seconds
+--- a/src/bin/pgcopydb/ld_apply.c
++++ b/src/bin/pgcopydb/ld_apply.c
+@@ -1713,7 +1713,7 @@
+ 			feGetCurrentTimestamp() - worker->lastSent >= APPLY_SPOOL_IDLE_PING_MS *
+ 			1000LL)
+ 		{
+-			if (!stream_apply_spool_ping(context))
++			if (false)
+ 			{
+ 				return false;
+ 			}

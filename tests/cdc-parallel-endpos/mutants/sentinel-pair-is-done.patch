@@ -1,0 +1,15 @@
+# case: before-marker
+# check: resume accepted the sentinel pair without a done marker
+--- a/src/bin/pgcopydb/ld_apply.c
++++ b/src/bin/pgcopydb/ld_apply.c
+@@ -184,9 +184,7 @@
+ 		return false;
+ 	}
+ 
+-	return rawSpool
+-		   ? stream_apply_marker_at_endpos(sourceDB, endpos)
+-		   : endpos <= replayLSN;
++	return endpos <= replayLSN;
+ }
+ 
+ 

@@ -2,6 +2,10 @@
 
 set -euo pipefail
 
+if [[ -n ${PGCOPYDB_TEST_BINARY_DIR:-} ]]; then
+    export PATH="${PGCOPYDB_TEST_BINARY_DIR}:${PATH}"
+fi
+
 # One receiver and three workers share a cut. Clean completion moves every
 # origin through the safe confirm position. Incomplete work must stay resumable.
 
@@ -125,21 +129,24 @@ pause_process() {
 
 start() {
     label=$1
+    worker_count=${2:-3}
     dir=/tmp/$1
     log=${dir}.log
     sql "${TGT}" -c 'drop schema if exists ep cascade' > /dev/null
-    pgcopydb clone --follow --verbose --dir "${dir}" --wal-workers 3 > "${log}" 2>&1 &
+    pgcopydb clone --follow --verbose --dir "${dir}" --wal-workers "${worker_count}" > "${log}" 2>&1 &
     pid=$!
     wait_log 1 'Started single-slot dispatch process'
     check 'source slot and publication' "${S} ${S}" \
           "$(sql "${SRC}" -c 'select slot_name from pg_replication_slots') $(sql "${SRC}" -c 'select pubname from pg_publication')"
-    check 'target origins' "${S} ${S}_w1 ${S}_w2" \
+    local expected="${S} ${S}_w1"
+    (( worker_count != 3 )) || expected+=" ${S}_w2"
+    check 'target origins' "${expected}" \
           "$(sql "${TGT}" -c 'select string_agg(roname, chr(32) order by roname collate "C") from pg_replication_origin')"
 }
 
 resume() {
     log=/tmp/${label}-resume.log
-    pgcopydb follow --resume --not-consistent --verbose --dir "${dir}" --wal-workers 3 > "${log}" 2>&1 &
+    pgcopydb follow --resume --not-consistent --verbose --dir "${dir}" --wal-workers "${worker_count}" > "${log}" 2>&1 &
     pid=$!
 }
 
@@ -150,7 +157,7 @@ set_endpos() {
 done_at() {
     finish 120
     [ "${rc}" -eq 0 ] || fail "follow exited ${rc}"
-    grep -qF "Follow mode is now done, 3 WAL workers reached endpos $1," "${log}" ||
+    grep -qF "Follow mode is now done, ${worker_count} WAL workers reached endpos $1," "${log}" ||
         fail "follow did not finish at $1"
 }
 
@@ -244,6 +251,88 @@ insert into ep.b select i, 'seed' from generate_series(1, 10) i;
 insert into ep.c select i, 'seed' from generate_series(1, 10) i;
 insert into ep.r select i, 'seed' from generate_series(1, 10) i;
 SQL
+
+interleaved() {
+    start interleaved 2
+    local w0 w1 xpid xp yx yf xf xe first_write midpoint blocker wait_pid tick observed
+    local file="${dir}.assignments" segments
+    w0=$(process 'apply 0'); w1=$(process 'apply 1')
+    pause_process "${w0}"; pause_process "${w1}"
+    mkfifo "${dir}.in"
+    PGAPPNAME=ep_g16_x psql -XAtq -v ON_ERROR_STOP=1 -d "${SRC}" <"${dir}.in" >"${dir}.x" 2>&1 &
+    xpid=$!
+    exec 4>"${dir}.in"
+    echo "begin; insert into ep.b values(601,'long'); select txid_current()%4294967296, pg_current_wal_insert_lsn();" >&4
+    for _ in $(seq 100); do
+        grep -Eq '^[0-9]+[|][0-9A-F]+/[0-9A-F]+' "${dir}.x" && break
+        sleep 0.1
+    done
+    IFS='|' read -r xp first_write < "${dir}.x"
+    [[ ${xp} =~ ^[0-9]+$ && -n ${first_write} ]] || fail 'long transaction did not begin'
+    yx=$(sql "${SRC}" -c "begin; insert into ep.a values(600,'short'); insert into ep.c values(600,'short'); select txid_current()%4294967296; commit")
+    echo "insert into ep.x values(601,'long'); commit;" >&4
+    exec 4>&-
+    wait "${xpid}" || fail 'long transaction did not commit'
+    for _ in $(seq 120); do
+        segments=("${dir}"/cdc/*.asg)
+        if [[ -f ${segments[0]} ]]; then
+            cat "${segments[@]}" >"${file}"
+            [[ $(wc -c < "${file}") -ge 54 ]] && break
+        fi
+        sleep 0.2
+    done
+    [[ -f ${file} && $(wc -c < "${file}") -ge 54 ]] || fail 'interleaved assignments not recorded'
+    check 'short and long transactions assigned to different workers' '0 1' \
+          "$(od -An -tu1 -j 16 -N 1 "${file}" | xargs) $(od -An -tu1 -j 43 -N 1 "${file}" | xargs)"
+    pgcopydb list spool --json --dir "${dir}" >"${dir}.index"
+    yf=$(jq -er --argjson xid "${yx}" '.[]|select(.xid==$xid and .seq==1)|.end_lsn' "${dir}.index")
+    read -r xf xe < <(jq -er --argjson xid "${xp}" '.[]|select(.xid==$xid and .seq==2)|[.final_lsn,.end_lsn]|@tsv' "${dir}.index")
+    midpoint=$(sql "${SRC}" -c "select '${xf}'::pg_lsn + floor(('${xe}'::pg_lsn-'${xf}'::pg_lsn)/2)")
+    check 'cut admits short commit and long BEGIN but excludes long commit' t \
+          "$(sql "${SRC}" -c "select '${first_write}'::pg_lsn < '${yf}'::pg_lsn and '${yf}'::pg_lsn <= '${xf}'::pg_lsn and '${xf}'::pg_lsn <= '${midpoint}'::pg_lsn and '${midpoint}'::pg_lsn < '${xe}'::pg_lsn")"
+    set_endpos "${midpoint}"
+    wait_log 1 "endpos is now set to ${midpoint}"
+    # Worker 0 holds completion back while worker 1 independently evaluates its cut.
+    mkfifo "${dir}.lock"
+    psql -XAtq -v ON_ERROR_STOP=1 -d "${TGT}" <"${dir}.lock" >"${dir}.held" 2>&1 &
+    blocker=$!
+    exec 5>"${dir}.lock"
+    echo "begin; lock table ep.a in access exclusive mode; select 'held';" >&5
+    for _ in $(seq 60); do grep -qx held "${dir}.held" && break; sleep 0.1; done
+    grep -qx held "${dir}.held" || fail 'third session did not hold short table'
+    tick=$(sql "${TGT}" -c 'select clock_timestamp()')
+    kill -CONT "${w0}" "${w1}"
+    for _ in $(seq 100); do
+        wait_pid=$(sql "${TGT}" -c "select count(*) from pg_stat_activity where application_name like '%follow apply 0%' and wait_event_type='Lock'")
+        [[ ${wait_pid} == 1 ]] && break
+        sleep 0.1
+    done
+    check 'worker zero reached the eligible transaction' 1 "${wait_pid}"
+    for _ in $(seq 160); do
+        observed=$(sql "${TGT}" -c "select exists(select 1 from pg_stat_activity where application_name like '%follow apply 1%' and state_change > '${tick}' and lower(query)='select 1') or exists(select 1 from ep.b where id=601)")
+        [[ ${observed} == t ]] && break
+        sleep 0.1
+    done
+    check 'worker one evaluated its independent assignment' t "${observed}"
+    echo 'commit;' >&5; exec 5>&-; wait "${blocker}"
+    finish 120
+    local seen
+    seen=$(sql "${TGT}" -At -c "select (select count(*) from ep.b where id=601),(select count(*) from ep.x where id=601)")
+    if [[ ${seen} != '0|0' ]]; then
+        echo 'FAIL: transaction committing above the cut reached the target' >&2
+        exit 1
+    fi
+    [[ ${rc} == 0 ]] || fail "two-worker finish exited ${rc}"
+    check 'both eligible rows reached target' '1|1' \
+          "$(sql "${TGT}" -c "select (select count(*) from ep.a where id=600),(select count(*) from ep.c where id=600)")"
+    cleanup
+    echo 'PASS: two overlapping transactions obey their commit cut'
+}
+case ${CASE:-all} in
+    all) interleaved ;;
+    interleaved) interleaved; exit 0 ;;
+    *) fail "unknown case ${CASE}" ;;
+esac
 
 # Raise the requested end after one worker has already moved its origin.
 start raise

@@ -1,0 +1,12 @@
+# case: parallel
+# check: worker inherited lock timeout
+--- a/src/bin/pgcopydb/ld_apply.c
++++ b/src/bin/pgcopydb/ld_apply.c
+@@ -75,7 +75,6 @@
+ 	{ "session_replication_role", "'replica'" },
+ 	{ "row_security", "off" },
+ 	{ "default_transaction_isolation", "'read committed'" },
+-	{ "lock_timeout", "0" },
+ 	{ "idle_in_transaction_session_timeout", "0" },
+ 	{ NULL, NULL },
+ };

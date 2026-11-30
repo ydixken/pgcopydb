@@ -1,3 +1,5 @@
+# case: sqlite
+# check: sqlite: the timestamptz key text did not change across the reconnect
 Mutant: every mode pins the settings, not only the raw path. Must fail: the sqlite case check "the timestamptz key text did not change across the reconnect".
 Apply from the repository root with git apply, and never commit it applied.
 

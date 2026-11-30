@@ -3,6 +3,7 @@
 set -euo pipefail
 
 selector=${CASE:-all}
+pg=${PGVERSION:-16}
 shopt -s nullglob
 patches=(mutants/*.patch)
 selected=
@@ -58,9 +59,7 @@ if [[ -z $selected ]]; then
     compose down --volumes --remove-orphans
 fi
 
-compose build --quiet mutants
-PGCOPYDB_TEST_MUTANT=$selected compose run --rm --no-deps mutants
-
+builder_ready=false
 for mutant in "${patches[@]}"; do
     name=${mutant##*/}
     name=${name%.patch}
@@ -70,6 +69,24 @@ for mutant in "${patches[@]}"; do
         printf 'Invalid case or check in %s\n' "$mutant" >&2
         exit 1
     fi
+
+    min_pg=$(sed -n 's/^# min-pg: //p' "$mutant")
+    if [[ -n $min_pg ]]; then
+        if [[ ! $min_pg =~ ^[1-9][0-9]*$ || ! $pg =~ ^[1-9][0-9]*$ ]]; then
+            printf 'Invalid PostgreSQL version for %s\n' "$mutant" >&2
+            exit 1
+        fi
+        if (( pg < min_pg )); then
+            printf 'N/A: %s requires PostgreSQL %s (using %s)\n' "$name" "$min_pg" "$pg"
+            continue
+        fi
+    fi
+
+    if ! "$builder_ready"; then
+        compose build --quiet mutants
+        builder_ready=true
+    fi
+    PGCOPYDB_TEST_MUTANT=$name compose run --rm --no-deps mutants
 
     result=0
     CASE=$scenario PGCOPYDB_TEST_BINARY_DIR="/mutants/$name" compose run --rm --remove-orphans test \

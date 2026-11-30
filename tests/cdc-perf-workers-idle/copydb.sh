@@ -2,6 +2,10 @@
 
 set -euo pipefail
 
+if [[ -n ${PGCOPYDB_TEST_BINARY_DIR:-} ]]; then
+    export PATH="${PGCOPYDB_TEST_BINARY_DIR}:${PATH}"
+fi
+
 # The source slot must advance while an idle worker stays at its initial origin.
 # A first insert into an idle table must arrive under load at a finite endpos.
 # The keyless table id.ev exposes duplicate apply as a count.
@@ -30,6 +34,7 @@ check() { echo "${1}: want [${2}] got [${3}]"; test "${2}" = "${3}" || fail "${1
 lsn_cmp() { sql "${SRC}" -c "select '$1'::pg_lsn $2 '$3'::pg_lsn"; }
 confirmed() { sql "${SRC}" -c "select confirmed_flush_lsn from pg_replication_slots where slot_name = '$1'"; }
 
+case ${CASE:-all} in all|checkpoint) ;; *) fail "unknown case ${CASE}" ;; esac
 pgcopydb ping
 
 sql "${SRC}" <<'SQL'
@@ -57,6 +62,55 @@ check 'source slot and publication' "${S} ${S}" \
       "$(sql "${SRC}" -c 'select slot_name from pg_replication_slots') $(sql "${SRC}" -c 'select pubname from pg_publication')"
 check 'target origins' "${S} ${S}_w1 ${S}_w2" \
       "$(sql "${TGT}" -c 'select string_agg(roname, chr(32) order by roname collate "C") from pg_replication_origin')"
+
+# Stop the first worker before the source produces its first CDC transaction.
+w0=$(pgrep -f '^pgcopydb: follow apply 0( |$)') || fail 'missing first apply worker'
+kill -STOP "${w0}"
+for _ in $(seq 50); do
+    [[ $(ps -o stat= -p "${w0}") == *T* ]] && break
+    sleep 0.1
+done
+[[ $(ps -o stat= -p "${w0}") == *T* ]] || fail 'first worker did not stop'
+sql "${SRC}" -c 'truncate id.idle2'
+assignment=
+for _ in $(seq 100); do
+    assignment=$(find "${dir}/cdc" -name '*.asg' -print -quit)
+    [[ -n ${assignment} && $(wc -c < "${assignment}") -ge 27 ]] && break
+    sleep 0.2
+done
+[[ -n ${assignment} && $(wc -c < "${assignment}") -ge 27 ]] || fail 'first barrier was not assigned'
+check 'first assignment is worker zero and a barrier' '0 1 0' \
+      "$(od -An -tu1 -j 16 -N 3 "${assignment}" | xargs)"
+check 'first barrier has not reached the target' 10 "$(sql "${TGT}" -c 'select count(*) from id.idle2')"
+catalog="${dir}/schema/source.db"
+created=$(sql "${TGT}" -c "select pg_replication_origin_progress('${S}_w2', true)")
+checkpoint() { sqlite3 -init /dev/null -batch -noheader -list -readonly -cmd '.timeout 2000' "${catalog}" "select $1 from sentinel where id=1"; }
+check 'W is persisted before the first barrier executes' "${created} 24" \
+      "$(checkpoint replay_lsn) $(checkpoint 'length(required_origins)')"
+kill -CONT "${w0}"
+for _ in $(seq 120); do
+    [[ $(sql "${TGT}" -c 'select count(*) from id.idle2') == 0 ]] && break
+    sleep 0.2
+done
+check 'first barrier reached the target' 0 "$(sql "${TGT}" -c 'select count(*) from id.idle2')"
+for _ in $(seq 60); do
+    [[ $(lsn_cmp "$(checkpoint replay_lsn)" '>' "${created}") == t ]] && break
+    sleep 0.2
+done
+check 'idle worker still has the bootstrap origin' "${created}" \
+      "$(sql "${TGT}" -c "select pg_replication_origin_progress('${S}_w2', true)")"
+check 'W advances past the idle origin' t "$(lsn_cmp "$(checkpoint replay_lsn)" '>' "${created}")"
+if [[ ${CASE:-all} == checkpoint ]]; then
+    pgcopydb stream sentinel set endpos --dir "${dir}" "$(sql "${SRC}" -c 'select pg_current_wal_flush_lsn()')"
+    for _ in $(seq 240); do
+        kill -0 "${pid}" 2>/dev/null || break
+        sleep 0.5
+    done
+    ! kill -0 "${pid}" 2>/dev/null || fail 'checkpoint run did not finish'
+    wait "${pid}" || fail 'checkpoint run failed'
+    pgcopydb stream cleanup --dir "${dir}"
+    exit 0
+fi
 
 # A transaction at a time leaves the other workers idle.
 created=$(sql "${TGT}" -c "select pg_replication_origin_progress('${S}_w2', true)")

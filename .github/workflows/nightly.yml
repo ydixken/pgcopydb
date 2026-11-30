@@ -332,4 +332,5 @@ jobs:
           - cdc-perf-workers-idle
           - cdc-parallel-barrier
           - cdc-parallel-unique
+          - cdc-parallel-endpos
     steps: *test-steps

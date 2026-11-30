@@ -207,6 +207,7 @@ jobs:
           - cdc-parallel-differential
           - cdc-parallel-barrier
           - cdc-parallel-unique
+          - cdc-parallel-endpos
           - cdc-origin-source-performance
           - cdc-parallel-isolation
           - cdc-parallel-crash

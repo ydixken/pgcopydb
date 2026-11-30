@@ -1,4 +1,6 @@
-Mutant: the replication connection keeps the session settings, which is the state before the pin. Must fail: the performance case check "the timestamptz key text changed across the reconnect".
+# case: parallel
+# check: paused-worker replay differs after reconnect
+The reconnect changes the text of the composite key and lets the second worker apply its UPDATE before the paused INSERT.
 Apply from the repository root with git apply, and never commit it applied.
 
 --- a/src/bin/pgcopydb/pgsql.c

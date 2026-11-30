@@ -1,3 +1,5 @@
+# case: performance
+# check: performance: the bytea key text changed across the reconnect
 Mutant: bytea_output is left out of the pinned settings. Must fail: the performance case check "the bytea key text changed across the reconnect".
 Apply from the repository root with git apply, and never commit it applied.
 

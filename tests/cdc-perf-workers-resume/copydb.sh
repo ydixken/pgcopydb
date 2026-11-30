@@ -2,6 +2,10 @@
 
 set -euo pipefail
 
+if [[ -n ${PGCOPYDB_TEST_BINARY_DIR:-} ]]; then
+    export PATH="${PGCOPYDB_TEST_BINARY_DIR}:${PATH}"
+fi
+
 # Interrupt the single-slot pipeline after a durable target COMMIT, during
 # receive, and at the supervisor. Keyless rows expose duplicate replay.
 
@@ -166,9 +170,10 @@ finished() {
 # gdb_kill pid ignore finish breakpoint: attach to pid and kill it at the
 # breakpoint, after the function returned when finish is 1
 gdb_kill() {
+    rm -f "/tmp/${tc}/gdb-armed"
     timeout 120s sudo -n gdb -q -batch -p "$1" \
         -ex "set \$finish = $3" -ex "break $4" -ex "ignore 1 $2" \
-        -x /usr/src/pgcopydb/attach-kill.gdb > "/tmp/${tc}/gdb.log" 2>&1 ||
+        -ex "shell touch /tmp/${tc}/gdb-armed" -x /usr/src/pgcopydb/attach-kill.gdb > "/tmp/${tc}/gdb.log" 2>&1 ||
         { local rc=$?; cat "/tmp/${tc}/gdb.log"; fail "gdb exited ${rc}"; }
     grep -q '^KILLED-AT-BREAKPOINT$' "/tmp/${tc}/gdb.log" ||
         { cat "/tmp/${tc}/gdb.log"; fail "pid $1 did not reach $4"; }
@@ -356,6 +361,97 @@ SQL
     echo "PASS [${tc}]"
 }
 
+assignment_resume() {
+    begin_case assignment
+    local dir=/tmp/assignment/run log=/tmp/assignment/clone.log
+    local w1 debugger blocker w segment seq commit_lsn held_w seed ended rc
+    src -c 'create table pending(id integer primary key)' \
+        -c 'create table committed(id integer primary key)'
+    pgcopydb clone --follow --wal-workers 3 --dir "${dir}" >"${log}" 2>&1 &
+    pid=$!
+    running
+    src -c 'insert into pending values(1)'
+    for _ in $(seq 160); do
+        seed=$(tgt -c "select pg_replication_origin_progress('${S}', true)")
+        held_w=$(pgcopydb stream sentinel get --replay-lsn --dir "${dir}")
+        [[ $(tgt -c 'select count(*) from pending') == 1 && ${held_w} == "${seed}" ]] && break
+        sleep 0.2
+    done
+    check 'seed reached target' 1 "$(tgt -c 'select count(*) from pending')"
+    check 'seed checkpoint exceeds the original slot position' t \
+          "$(src -c "select '${seed}'::pg_lsn > '$(slot_lsn "${dir}")'::pg_lsn")"
+    check 'seed reached stored W' "${seed}" "${held_w}"
+
+    # The earlier pending commit keeps W below the durable commit on worker 1.
+    mkfifo "/tmp/${tc}/holder.in"
+    psql -XAtq -v ON_ERROR_STOP=1 -d "${PGCOPYDB_TARGET_PGURI}" \
+        <"/tmp/${tc}/holder.in" >"/tmp/${tc}/holder.out" 2>&1 &
+    blocker=$!
+    exec 3>"/tmp/${tc}/holder.in"
+    echo "begin; lock table pending in access exclusive mode; select 'held';" >&3
+    for _ in $(seq 100); do grep -qx held "/tmp/${tc}/holder.out" && break; sleep 0.1; done
+    grep -qx held "/tmp/${tc}/holder.out" || fail 'target lock was not acquired'
+    src -c 'insert into pending values(2)'
+    for _ in $(seq 100); do
+        w=$(tgt -c "select count(*) from pg_stat_activity where application_name like '%follow apply 0%' and wait_event_type='Lock'")
+        [[ ${w} == 1 ]] && break
+        sleep 0.1
+    done
+    check 'worker 0 holds the earlier assignment' 1 "${w}"
+    w1=$(pgrep -f '^pgcopydb: follow apply 1( |$)') || fail 'missing apply worker 1'
+    gdb_kill "${w1}" 0 1 pgsql_replication_origin_xact_commit &
+    debugger=$!
+    for _ in $(seq 160); do
+        [[ -e /tmp/${tc}/gdb-armed ]] && break
+        kill -0 "${debugger}" || break
+        sleep 0.1
+    done
+    [[ -e /tmp/${tc}/gdb-armed ]] || fail 'commit breakpoint was not armed'
+    src -c 'insert into committed values(3)'
+    wait "${debugger}"
+    # Abort the blocked transaction before its client can finish the in-flight COMMIT.
+    tgt -c "select pg_terminate_backend(pid) from pg_stat_activity where application_name like '%follow apply 0%' and wait_event_type='Lock'" >/dev/null
+    stopped 'kill after the durable peer commit'
+    commit_lsn=$(tgt -c "select pg_replication_origin_progress('${S}_w1',true)")
+    check 'durable killed row exists once' 1 "$(tgt -c 'select count(*) from committed where id=3')"
+    check 'stored W remains behind the killed commit' t \
+          "$(src -c "select '${held_w}'::pg_lsn = '$(pgcopydb stream sentinel get --replay-lsn --dir "${dir}")' and '${held_w}'::pg_lsn < '${commit_lsn}'")"
+    read -r segment seq < <(pgcopydb list spool --json --dir "${dir}" |
+        jq -er --arg lsn "${commit_lsn}" '.[] | select(.end_lsn==$lsn) | [.segment,.seq] | @tsv')
+    check 'killed assignment differs from a fresh round-robin choice' 3 "${seq}"
+    check 'the killed commit belongs to worker 1' 1 "$(assigned_worker "${dir}/cdc/${segment}.asg" "${seq}")"
+
+    # Worker 2 has not advanced to that LSN. Reassigning the recovered row there
+    # attempts its INSERT again, even though worker 1's origin covers it.
+    check 'worker 2 has not applied the killed commit' t \
+          "$(tgt -c "select pg_replication_origin_progress('${S}_w2',true) < '${commit_lsn}'::pg_lsn")"
+    pgcopydb stream sentinel set endpos --current --dir "${dir}" >/dev/null
+    log=/tmp/assignment/resume.log
+    pgcopydb follow --resume --not-consistent --dir "${dir}" --wal-workers 3 3>&- >"${log}" 2>&1 &
+    pid=$!
+    echo 'commit;' >&3
+    exec 3>&-
+    wait "${blocker}"
+    ended=$((SECONDS + 90))
+    while kill -0 "${pid}" 2>/dev/null; do
+        (( SECONDS < ended )) || fail 'assignment resume timed out'
+        sleep 0.2
+    done
+    rc=0
+    wait "${pid}" || rc=$?
+    pid=
+    if grep -Eq 'duplicate key value violates unique constraint "committed_pkey"' "${log}"; then
+        echo 'FAIL: resumed worker replayed the already committed row' >&2
+        exit 1
+    fi
+    (( rc == 0 )) || fail "assignment resume exited ${rc}"
+    check 'pending row and committed row persisted once' '1,2|3' \
+          "$(tgt -c "select (select string_agg(id::text,',' order by id) from pending),(select string_agg(id::text,',' order by id) from committed)")"
+    wait_slots_inactive
+    pgcopydb stream cleanup --dir "${dir}"
+    echo 'PASS: resume kept the killed commit on its original worker'
+}
+
 setup_kills() {
     begin_case setup
     local dir=/tmp/setup/run lsn
@@ -380,7 +476,8 @@ setup_kills() {
 
 for c in ${CASE:-all}; do
     case "${c}" in
-        all) kills; setup_kills ;;
+        all) assignment_resume; kills; setup_kills ;;
+        assignment) assignment_resume ;;
         kills) kills ;;
         setup) setup_kills ;;
         *) fail "unknown case ${c}" ;;

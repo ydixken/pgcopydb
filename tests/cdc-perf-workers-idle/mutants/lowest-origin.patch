@@ -1,0 +1,18 @@
+# case: checkpoint
+# check: W advances past the idle origin
+--- a/src/bin/pgcopydb/ld_checkpoint.c
++++ b/src/bin/pgcopydb/ld_checkpoint.c
+@@ -273,7 +273,12 @@
+ 		}
+ 
+ 		const SpoolAssignmentRecord *assignment = &cursor->assignment;
+-		if (assignment->endLSN > progress[assignment->worker].progress)
++		uint64_t lowest = progress[0].progress;
++		for (unsigned int i = 1; i < workerCount; i++)
++		{
++			lowest = Min(lowest, progress[i].progress);
++		}
++		if (assignment->endLSN > lowest)
+ 		{
+ 			break;
+ 		}
