@@ -2714,6 +2714,7 @@ typedef struct SingleSlotFollow
 	uint64_t readBeforeSeq;
 	uint64_t relationEnd;
 	bool endposInitialized;
+	bool slotAtStart;
 	bool closeHold;
 	bool restart;
 } SingleSlotFollow;
@@ -2886,6 +2887,7 @@ follow_single_slot_source(SingleSlotFollow *follow)
 				  "LSN %X/%X", LSN_FORMAT_ARGS(watermark));
 		return false;
 	}
+	follow->slotAtStart = confirmed == slot.lsn && slot.lsn == specs->sentinel.startpos;
 	return true;
 }
 
@@ -3391,6 +3393,26 @@ follow_single_slot_hold(SingleSlotFollow *follow)
 
 
 static bool
+follow_single_slot_recheck_origins(SingleSlotFollow *follow)
+{
+	FollowShared *shared = follow->specs->shared;
+	follow_single_slot_hold(follow);
+	for (unsigned int k = 0; k < follow->count; k++)
+	{
+		while (shared_load(&shared->workers[k].holdGeneration) != follow->generation)
+		{
+			if (!follow_single_slot_pause(follow))
+			{
+				return false;
+			}
+		}
+	}
+	shared_store(&shared->holdGeneration, 0);
+	return true;
+}
+
+
+static bool
 follow_single_slot_refresh_endpos(SingleSlotFollow *follow)
 {
 	StreamSpecs *specs = follow->specs;
@@ -3692,7 +3714,8 @@ follow_single_slot_settle(SingleSlotFollow *follow, FollowWorkerProgress *progre
 
 
 static bool
-follow_single_slot_check_facts(StreamSpecs *specs)
+follow_single_slot_check_facts(StreamSpecs *specs, uint64_t watermark, uint64_t
+							   relationEnd)
 {
 	DatabaseCatalog readonly = { 0 };
 	PGSQL target = { 0 };
@@ -3700,7 +3723,7 @@ follow_single_slot_check_facts(StreamSpecs *specs)
 				 pgsql_init(&target, specs->connStrings->target_pguri,
 							PGSQL_CONN_TARGET) &&
 				 dispatch_validate_facts(specs->paths.dir, &readonly, &target,
-										 InvalidXLogRecPtr, UINT64_MAX);
+										 watermark, relationEnd);
 	pgsql_finish(&target);
 	bool closed = catalog_close(&readonly);
 	return valid && closed;
@@ -3729,17 +3752,23 @@ follow_single_slot_round(CopyDataSpec *copySpecs, StreamSpecs *specs,
 				 copySpecs->sourceSnapshot.exportedCreateSlotSnapshot;
 	bool freshPrefetch = first && fresh && !specs->sentinel.apply &&
 						 follow.checkpoint.lowWaterMark == InvalidXLogRecPtr;
-	bool preflightBeforeApply = !freshPrefetch && !specs->sentinel.apply &&
-								!IS_EMPTY_STRING_BUFFER(specs->coordHost) &&
-								specs->coordPort > 0;
 	FollowRound result = FOLLOW_ROUND_FAILED;
 	if ((!freshPrefetch && specs->connStrings->source_pguri != NULL &&
 		 !follow_single_slot_source(&follow)) ||
-		(freshPrefetch && !follow_single_slot_check_facts(specs)) ||
+		(freshPrefetch && !follow_single_slot_check_facts(specs, InvalidXLogRecPtr,
+														  UINT64_MAX)) ||
 		!follow_single_slot_healthy(&follow) || !follow_single_slot_receive(&follow))
 	{
 		goto done;
 	}
+	bool resumePrefetch = first && copySpecs->resume && !fresh &&
+						  !specs->sentinel.apply &&
+						  follow.slotAtStart && follow.checkpoint.lowWaterMark ==
+						  InvalidXLogRecPtr;
+	bool preflightBeforeApply = !freshPrefetch && !specs->sentinel.apply &&
+								(resumePrefetch || (!IS_EMPTY_STRING_BUFFER(
+														specs->coordHost) &&
+													specs->coordPort > 0));
 
 	if (freshPrefetch)
 	{
@@ -3771,13 +3800,44 @@ follow_single_slot_round(CopyDataSpec *copySpecs, StreamSpecs *specs,
 		goto done;
 	}
 
-	/* A resumed TCP client must be able to enable apply after read-only proof. */
-	if (preflightBeforeApply &&
-		(!follow_single_slot_open_sentinel(&follow) ||
-		 !follow_single_slot_start_coordinator(&follow) ||
-		 !follow_single_slot_wait_apply(&follow)))
+	if (preflightBeforeApply)
 	{
-		goto done;
+		if (!follow_single_slot_open_sentinel(&follow) ||
+			!follow_single_slot_start_coordinator(&follow))
+		{
+			goto done;
+		}
+		if (resumePrefetch)
+		{
+			/* All origins hold the verified slot start. Keep feedback and apply held. */
+			shared_store(&shared->startReceive, 1);
+		}
+		do {
+			if (!follow_single_slot_wait_apply(&follow))
+			{
+				goto done;
+			}
+			if (resumePrefetch)
+			{
+				/* Receive can append relations. Only the original prefix has stored facts. */
+				FollowCheckpoint current = { 0 };
+				if (!follow_single_slot_recheck_origins(&follow) ||
+					!follow_single_slot_read_checkpoint(specs, &current,
+														&specs->sentinel) ||
+					!follow_single_slot_checkpoint_equal(&stored, &current,
+														 follow.count) ||
+					specs->sentinel.startpos != follow.checkpoint.lowWaterMark ||
+					(specs->sentinel.apply &&
+					 !follow_single_slot_check_facts(specs,
+													 follow.checkpoint.lowWaterMark,
+													 follow.relationEnd)))
+				{
+					log_error(
+						"Could not revalidate the initial checkpoint before enabling apply");
+					goto done;
+				}
+			}
+		} while (!specs->sentinel.apply);
 	}
 
 	FollowCheckpointStartup startup = follow_single_slot_start_checkpoint(&follow,

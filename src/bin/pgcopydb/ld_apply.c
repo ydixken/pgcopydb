@@ -1742,6 +1742,22 @@ worker_loop(ApplyWorker *worker)
 
 			case WORKER_ACK_HOLD:
 			{
+				if (!decision.go)
+				{
+					/* A target restart can end the origin session while apply is gated. */
+					PGSQL *target = &context->applyPgConn;
+					uint64_t durable = InvalidXLogRecPtr;
+					if (!pgsql_disable_pipeline_mode(target) ||
+						!pgsql_replication_origin_progress(target, context->origin, true,
+														   &durable) ||
+						durable != context->previousLSN || !pgsql_enable_pipeline_mode(
+							target))
+					{
+						log_error("Could not verify the held replication origin \"%s\"",
+								  context->origin);
+						return false;
+					}
+				}
 				shared_store(&worker->progress->holdGeneration, decision.holdGeneration);
 				break;
 			}

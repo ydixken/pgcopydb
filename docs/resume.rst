@@ -253,6 +253,11 @@ A resume refuses a different mode or worker count, a missing or invalid slot, or
 It also refuses a target that has lost commits below the saved low-water mark or a target table whose classification no longer matches the recorded one.
 If a schema change made while follow was stopped changed a table's classification, restore the previous schema before resuming.
 
+Before the first checkpoint, a resume with apply disabled can receive transactions into the local spool if the source slot and all target origins are still at the slot creation LSN and the assignment log contains no transactions.
+The source slot stays at its creation LSN during this receive.
+When apply is enabled, each worker verifies its target origin session before the supervisor saves the first checkpoint and starts applying changes.
+A resume with a nonzero replay low-water mark waits for apply to be enabled before receiving.
+
 Foreign keys with SQLite WAL workers
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 

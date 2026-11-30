@@ -59,6 +59,13 @@ wait_slots_inactive() {
 
 pgcopydb ping
 
+if [[ ${CASE:-all} == all || ${CASE:-all} == bootstrap ]]; then
+    # shellcheck source=bootstrap.sh
+    source "$(dirname "$0")/bootstrap.sh"
+    test_bootstrap_prefetch
+    if [[ ${CASE:-all} == bootstrap ]]; then exit 0; fi
+fi
+
 #
 # usage
 #
