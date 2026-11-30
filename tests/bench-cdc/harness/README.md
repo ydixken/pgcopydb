@@ -26,7 +26,11 @@ tests/bench-cdc/
 │   ├── order-Q-B.txt  # workload B, 5 alternating pairs of BASE-1 and CAND-1
 │   ├── order-P1-A.txt # workload A, 5 blocks of the 5 Phase 1 gate variants
 │   ├── order-P1-B.txt # workload B, 5 blocks of the 5 Phase 1 gate variants
+│   ├── order-P2-*.txt # per-workload Phase 2 schedule at 2 and 8 target CPUs
+│   ├── overlap-rel.py # exact overlap from monotonic process timings
 │   ├── schema-b.sql   # workload B: 8 tables of 1.6 kB rows
+│   ├── schema-u.sql   # adds a second unique key to workload A
+│   ├── schema-t.sql   # adds a table with an ALWAYS trigger to workload A
 │   └── gen-b.sh       # workload B pgbench script
 ├── workload-a/        # workload A: schema.sql and gen.sh, read by the harness, the probe and the profile
 ├── probe/             # stage 0 probe of a single-slot apply, see probe/README.md
@@ -41,12 +45,12 @@ tests/bench-cdc/
 - `V27-8HT`: the image `IMAGE_V27`, `--wal-workers 8 --wal-high-traffic-tables` with the workload's hot tables.
 - `BASE-1`: the image `IMAGE_BASE`, `--wal-workers 1`, which must print the version `WANT_BASE`.
 - `CAND-1`: the image `IMAGE_CAND`, `--wal-workers 1`, which must print the version `WANT_CAND`.
-- `PERF-1`: the image `IMAGE_CAND`, `--wal-workers 1`, with `PGCOPYDB_FOLLOW_MODE=performance` in the runner container, because a build of this repository runs sqlite mode by default.
+- `PERF-1`, `PERF-2`, `PERF-4`, `PERF-8` and `PERF-16` use `IMAGE_CAND`, pass the selected worker count as `--wal-workers`, and set `PGCOPYDB_FOLLOW_MODE=performance` in the runner.
   `run.env` records the mode as `follow_mode`.
 - `RL`: a plain `pg_recvlogical` drain in the runner container of the image `IMAGE_CAND`, the yardstick for the receive rule.
   It has no apply phase, no `compare data` and no `apply_s`.
 
-`BASE-1`, `CAND-1`, `PERF-1` and `RL` need all four of `IMAGE_BASE`, `WANT_BASE`, `IMAGE_CAND` and `WANT_CAND`, and the three `V27` variants need `IMAGE_V27` and `WANT_V27`.
+`BASE-1`, `CAND-1`, the `PERF` variants and `RL` need all four of `IMAGE_BASE`, `WANT_BASE`, `IMAGE_CAND` and `WANT_CAND`, and the three `V27` variants need `IMAGE_V27` and `WANT_V27`.
 An unset one is a usage error.
 The `V27` variants measure the sqlite mode of a build of this repository, so they carry no default image: no rule reads the numbers of a published runner.
 `run.env` records every tag and image id.
@@ -56,6 +60,13 @@ All variants use `--plugin pgoutput --slot-name bench --origin bench`, and the c
 Workload A is the stage 0 OLTP workload from `../workload-a` (override with `STAGE0`), 1280000 transactions, seed 4242, hot tables `public.h1,public.h2,public.h3,public.h4,public.w01`.
 Workload B is 8 tables of rows with about 1.6 kB of base64 text from sha512, below the TOAST threshold, and transactions of 10 inserts and 2 updates on tables drawn Zipf s = 1.1, seed 4243, hot tables `public.b1,public.b2`.
 We size B at 88000 transactions for about 2 GB of WAL, extrapolated from the smoke run (8000 transactions wrote 257 MB, of which full-page images were a large share); check `wal_mb` of the first B run.
+Workload H runs the built-in pgbench `tpcb-like` script at scale 10 with 300000 transactions and seed 4244.
+Workload U adds the unique index `h1_id_k_uq` on `public.h1 (id, k)` to workload A.
+Workload T adds an insert script on `public.t_barrier`, which has a no-op `ENABLE ALWAYS` row trigger.
+The insert script takes 2000 of the 100000 total script weights.
+Set `T_DROP_TRIGGER=1` for the control with the same workload and the trigger removed.
+The parallel performance control checks the inactive slot and target origins at their creation position, then removes the trigger from both databases before pgbench starts.
+Its WAL byte count includes the source trigger removal.
 
 ## Images for BASE-1 and CAND-1
 
@@ -78,6 +89,16 @@ Each `docker build` line is the command that `make force-build` runs, with anoth
 No rule compares with the numbers of a published runner image: build the base right before the measurement, with the same recipe.
 
 ## Run procedure
+
+For a focused receive-only resume check, use `RECEIVE_BOUNDARY=1` with an explicit smoke size on workload A.
+The check adds one source row and proves its commit is in the durable spool before it enables apply.
+It checks the source slot, saved replay position, target origins, assignment files, and target row before and after receive.
+It requires the row on the target and a passing data comparison after apply.
+The run records local durable flush separately from source feedback, and stays out of full-size results.
+
+```sh
+RECEIVE_BOUNDARY=1 TXNS=3200 DST_CPUS=8 ./run-rel.sh "$OUT" PERF-8 A
+```
 
 1. Fresh source and target `postgres:18.7` (`SRC_CPUS` 4, `DST_CPUS` 2, `max_wal_size=16GB`, `checkpoint_timeout=1h`, so no checkpoint lands inside the backlog) and a pod (`POD_CPUS` 8) with the runner and a pgbench container; the work volume is chowned to the runner image's user.
 2. Schema and seed, then `pgcopydb clone` with the source quiesced.
@@ -105,9 +126,9 @@ It ends at the last `streamCloseFile: receive done at` line, which receive logs 
 
 The apply phase starts at the clock read just before `stream sentinel set apply`.
 With one worker it ends at `pipeline_state_end: apply done at` from the apply process (`sentinel.c:856`, called from 86bf908 `ld_apply.c:160`, 9d8b660 `ld_apply.c:177`).
-With 8 workers it ends at the last `WAL worker K with pid P has reached endpos` line of the supervisor (9d8b660 `follow.c:2347`), which it logs after that worker exits, within its 100 ms poll.
-`apply_pse_s` is the last per-worker `pipeline_state_end: apply done` line instead, which compares like for like with one worker.
-`exit_s` runs until follow exits, which with 8 workers includes the foreign key pass at endpos.
+In SQLite mode with multiple workers, it ends at the last `WAL worker K with pid P has reached endpos` line of the supervisor.
+In this mode, `apply_pse_s` uses the last per-worker `pipeline_state_end: apply done` line and `exit_s` includes the foreign key pass.
+The single-slot variants with multiple workers use `WAL workers reached endpos` for the supervisor end and the final `Worker stats` lines for `apply_pse_s`.
 
 > [!note]
 > Apply polls the sentinel once a second (`CATCHINGUP_SLEEP_MS`), so `apply_s` holds up to a second before apply starts; `apply_wake_s` shows how much.
@@ -123,15 +144,34 @@ The apply window runs until follow exits plus the target's counter settle (1 to 
 `host.log` holds the five busiest host processes of each host reading, the evidence behind a host CPU flag.
 The total memory of the runner includes the page cache of the spool it writes, so read `peak_anon_mb` for process memory.
 
+`phase2_stats` records dispatcher wait seconds by reason, assignment and directory sync counts and durations, peak dependency map size and RSS, target commits and total idle or wait time per worker, and table-key writer counts by source relation.
+Run with `TRACE_OVERLAP=1` to measure post-startup worker idleness that coincided with dispatcher waits.
+The parser requires Python 3 and complete timestamp files from every worker and the dispatcher.
+It reports idle worker-seconds by wait reason and the fraction of those worker-seconds that overlapped an oversized transaction between send and target commit.
+The fraction is null when there was no overlapping idle time.
+The report groups instrumented runs separately from ordinary timings.
+
+For live lag, first measure one-worker apply TPS in an ordinary workload A run with the same candidate and target CPU quota.
+Set `LIVE_REFERENCE_TPS` to that rate, rounded to an integer.
+Then run workload A with `LIVE_RATE` below and above the reference, at `PERF-1` and `PERF-8`, for the same `LIVE_SECONDS` (30 by default).
+The live result checks that pgbench actually stayed on the requested side of the reference rate.
+`live-lag.csv` records source flush minus the persisted sentinel replay position in bytes approximately every three seconds.
+The sentinel read adds diagnostic work during the trial.
+The harness ends follow at the measured source position and compares the complete target.
+Live lag does not count toward the gate throughput cells.
+
 A run is valid when all of these hold:
 
 - it exited 0, follow exited 0 and `compare data` passed;
-- every receive and every apply logged endpos once, and every receive's final flush LSN is at or past endpos;
+- for parallel performance, one sender and slot, all expected origins and worker completions, one receive completion, the requested supervisor endpos, and durable local flush at or past endpos all appear;
+- for SQLite mode and one-worker performance, each expected receiver and apply process logged endpos once and each final flush reached endpos;
 - the target's row counters did not move during the receive phase, and the apply wake time is logged and comes after `sentinel set apply`;
 - WAL bytes are positive, pgbench ran every transaction, and `rows_applied` equals `rows_workload`;
 - the CPU marks exist, the sampler lived and the disk check did not abort;
 - `stream cleanup` exited 0 and left no slot, publication or replication origin on either side;
 - in performance mode, the work directory holds a `cdc/*.seg` file after receive, so a build that ignores `PGCOPYDB_FOLLOW_MODE` cannot pass as performance mode.
+- multi-worker performance records the requested dispatcher, worker, and relation statistics;
+- workload T inserts matching nonzero barrier table rows, with the expected trigger state on both databases and positive barrier wait time in the multi-worker run (zero in the control).
 
 `RL` has no follow and no compare, so it keeps the rules it can answer and drops the rest: it exited 0, `pg_recvlogical` exited 0 and wrote a positive number of bytes, the receive CPU marks exist, WAL bytes are positive, pgbench ran every transaction, the run is not contended, and cleanup left no slot, publication or origin.
 We read the bytes the drain wrote, because a drain that found nothing to read also exits 0, in no time, and would otherwise read as the fastest receive of the session.
@@ -177,12 +217,17 @@ REF_VARIANT=RL ./report-rel.sh "$OUT"
 `matrix-rel.sh` takes an order file as its optional third argument, `order-<WORKLOAD>.txt` by default.
 `report-rel.sh` lists every variant its results hold, and prints each one against `REF_VARIANT` (default `V26-1`): the ratio of the medians, the conservative ratio, and min and max of both variants.
 
+Pass `order-P2-<WORKLOAD>.txt` to use the Phase 2 schedule.
+It runs the one- and eight-worker variants five times per CPU count and the two-, four-, and sixteen-worker variants three times each.
+Use `REF_VARIANT=PERF-1` to compare with one worker.
+
 Run the matrix again to resume it: valid runs are skipped and the others start over, the old directory kept as `<label>.prev-<epoch>`.
-A skipped run is not checked against the current images, so each comparison takes a new results directory.
-The matrix refuses to start with `TXNS`, `SEED`, `CLIENTS`, `LABEL`, `SRC_CPUS`, `DST_CPUS`, `POD_CPUS`, `PG_IMAGE`, `IMAGE_V26`, `STAGE0`, `BIG_IN` or `PRE_COMPARE_SQL` set, and skips only a run whose `result.json` is valid, full size and of the order line's variant and workload.
+A Phase 2 result must match the pinned candidate image ID and its version, the selected target CPU count, workload, and variant before the matrix skips it.
+Use a new results directory for comparisons that use legacy order files and different image builds.
+The matrix refuses workload, quota and diagnostic overrides, including `PRE_COMPARE_SQL`, `RECEIVE_BOUNDARY`, `T_DROP_TRIGGER` and `TRACE_OVERLAP`.
 A run is full size only when all of those settings have their defaults; `run.env` records each of them, and a `run.env` without them reads as not full size.
 `IMAGE_BASE`, `WANT_BASE`, `IMAGE_CAND`, `WANT_CAND`, `IMAGE_V27` and `WANT_V27` are inputs of the variants that need them, not overrides, so they do not change the full size.
-The report groups runs that are not full size apart from the full-size ones and labels them.
+The report groups full-size runs, smaller samples, receive-boundary tests, trigger controls and instrumented runs separately.
 `matrix-rel.sh` exits 1 when any run failed or ended not valid.
 
 > [!important]

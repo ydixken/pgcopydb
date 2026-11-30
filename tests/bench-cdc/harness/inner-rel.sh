@@ -2,7 +2,7 @@
 # pgcopydb steps run inside the runner container, one follow in $W/rel with
 # slot and origin bench (bench_w1.. for WAL workers). The variant comes from
 # the environment: N workers, WW=1 passes --wal-workers N, HT the hot tables.
-# Usage: inner-rel.sh init | endpos LSN | start | wait-receive SECS | apply-on | wait-exit SECS | drain LSN | cleanup
+# Usage: inner-rel.sh init | drop-t-trigger | endpos LSN | start | wait-sender SECS | wait-receive SECS | apply-on | wait-exit SECS | wait-live SECS | drain LSN | cleanup
 set -euo pipefail
 
 W=${W:-/var/run/pgcopydb}
@@ -10,6 +10,12 @@ D=$W/rel
 L=$W/logs
 FLOG=$L/follow.log
 N=${N:?N} WW=${WW:?WW} HT=${HT:-}
+receivers=$N
+parallel=0
+if [[ ${PGCOPYDB_FOLLOW_MODE:-} == performance && $N -gt 1 ]]; then
+  receivers=1
+  parallel=1
+fi
 # RL=1: the variant drains the slot with pg_recvlogical instead of applying
 RL=${RL:-0}
 RL_SLOT=bench_rl
@@ -35,12 +41,27 @@ RECV_CLOSE='streamCloseFile: receive done at'
 RECV_END='pipeline_state_end: receive done at'
 APPLY_PSE='pipeline_state_end: apply done at'
 APPLY_WAKE='The pgcopydb sentinel has enabled applying changes'
+PARALLEL_END="WAL workers reached endpos "
+
+wait_follow() {
+  local deadline=$((SECONDS + ${1:?SECS}))
+  until [[ -f $L/follow.rc ]]; do
+    ((SECONDS < deadline)) || { echo "inner-rel.sh: apply timeout" >&2; exit 1; }
+    sleep 0.5
+  done
+  local rc t
+  read -r rc t <"$L/follow.rc"
+  echo "follow_rc=$rc"
+  echo "exit_t=$t"
+}
 
 case $cmd in
   init)
     # follow creates the foreign keys at endpos from the clone's schema dump
-    mkdir -p "$D/schema"
-    cp "$W/base/schema/schema.dump" "$D/schema/"
+    if [[ ${PGCOPYDB_FOLLOW_MODE:-} != performance ]]; then
+      mkdir -p "$D/schema"
+      cp "$W/base/schema/schema.dump" "$D/schema/"
+    fi
     # job control gives follow a process group of its own, as setsid would
     set -m
     pgcopydb follow "${fargs[@]}" >"$L/init.log" 2>&1 &
@@ -48,23 +69,29 @@ case $cmd in
     set +m
     deadline=$((SECONDS + 600))
     # a failing query stops the wait instead of reading as zero
-    while got=$(src "select count(*) $streaming") && ((got != N)); do
-      ((SECONDS < deadline)) || { echo "inner-rel.sh: timeout waiting for $N receives to stream" >&2; exit 1; }
+    while got=$(src "select count(*) $streaming") && ((got != receivers)); do
+      ((SECONDS < deadline)) || { echo "inner-rel.sh: timeout waiting for $receivers receives to stream" >&2; exit 1; }
       kill -0 "$pid" 2>/dev/null || { echo "inner-rel.sh: follow exited early" >&2; exit 1; }
       sleep 1
     done
-    [[ $got == "$N" ]] || { echo "inner-rel.sh: walsender query failed" >&2; exit 1; }
+    [[ $got == "$receivers" ]] || { echo "inner-rel.sh: walsender query failed" >&2; exit 1; }
     kill -TERM -- "-$pid"
     rc=0
     wait "$pid" || rc=$?
     # with WAL workers the supervisor exits non-zero, foreign keys pending
-    if ((rc != 0)) && ! grep -q 'Foreign keys are pending' "$L/init.log"; then
+    if ((rc != 0)) && {
+      if ((parallel)); then ! grep -q 'Single-slot follow was asked to stop' "$L/init.log"
+      else ! grep -q 'Foreign keys are pending' "$L/init.log"; fi
+    }; then
       echo "inner-rel.sh: follow exited $rc on TERM" >&2
       exit 1
     fi
     slots=$(src "select count(*) from pg_replication_slots where $ours")
     origins=$(dst "select count(*) from pg_replication_origin where roname = 'bench' or roname like 'bench\_w%'")
-    ((slots == N && origins == N)) || { echo "inner-rel.sh: $slots slots, $origins origins, expected $N" >&2; exit 1; }
+    ((slots == receivers && origins == N)) ||
+      { echo "inner-rel.sh: $slots slots and $origins origins, expected $receivers and $N" >&2; exit 1; }
+    echo "init_senders=$got"
+    echo "init_origins=$origins"
     # prefetch: receive runs, apply waits for the sentinel
     pgcopydb stream sentinel set prefetch --dir "$D" 2>>"$L/sentinel.log"
     pgcopydb stream sentinel get --dir "$D" --json 2>>"$L/sentinel.log" | tee "$L/sentinel-init.json" |
@@ -72,6 +99,29 @@ case $cmd in
     # the drain's slot is created where follow created its own, before the backlog,
     # so both variants retain WAL from the same point
     if ((RL)); then src "select pg_create_logical_replication_slot('$RL_SLOT', 'pgoutput')" >/dev/null; fi
+    ;;
+  drop-t-trigger)
+    ((parallel)) || { echo "inner-rel.sh: T control requires parallel performance mode" >&2; exit 1; }
+    # Both T runs acquire the same slot and origins before the control changes the schema.
+    start=$(sqlite3 -readonly -init /dev/null -batch -noheader "$D/schema/source.db" "
+      select startpos from sentinel where id=1 and apply=0 and replay_lsn='0/0'
+        and not exists (select 1 from cdc_target_facts)
+        and not exists (select 1 from cdc_target_fact_revision)")
+    [[ $start =~ ^[0-9A-F]+/[0-9A-F]+$ && $start != 0/0 ]] ||
+      { echo "inner-rel.sh: T control needs a held initial sentinel with no target facts" >&2; exit 1; }
+    slot=$(src "select confirmed_flush_lsn from pg_replication_slots where slot_name='bench'
+                and not active and plugin='pgoutput' and database=current_database()")
+    origins=$(dst "select count(*) from pg_replication_origin
+                   where roname in (select case when i=0 then 'bench' else 'bench_w'||i end
+                                    from generate_series(0,$N-1) as g(i))
+                     and pg_replication_origin_progress(roname,true)='$start'::pg_lsn")
+    assignments=$(find "$D/cdc" -maxdepth 1 -type f -name '*.asg' -size +0c -print)
+    printf 'startpos=%s\nslot_confirmation=%s\norigins_at_start=%s\nassignment_files=%s\n' \
+      "$start" "$slot" "$origins" "$assignments"
+    [[ $slot == "$start" && $origins == "$N" && -z $assignments ]] ||
+      { echo "inner-rel.sh: T control requires an inactive slot and all origins at creation, without assignments" >&2; exit 1; }
+    src 'drop trigger bench_always on public.t_barrier'
+    dst 'drop trigger bench_always on public.t_barrier'
     ;;
   endpos)
     pgcopydb stream sentinel set endpos --dir "$D" "${2:?LSN}" >/dev/null 2>>"$L/sentinel.log"
@@ -91,15 +141,23 @@ case $cmd in
     while [[ ! -f $L/follow.rc ]]; do spool >>"$L/spool.tsv"; sleep 0.5; done
     wait
     ;;
+  wait-sender)
+    deadline=$((SECONDS + ${2:?SECS}))
+    until [[ $(src "select count(*) $streaming") == "$receivers" ]]; do
+      [[ ! -f $L/follow.rc && $SECONDS -lt $deadline ]] ||
+        { echo "inner-rel.sh: live receiver did not start" >&2; exit 1; }
+      sleep 0.5
+    done
+    ;;
   wait-receive)
     deadline=$((SECONDS + ${2:?SECS}))
-    until [[ -f $L/follow.start && -f $FLOG ]] && (($(count "$RECV_CLOSE") >= N)); do
+    until [[ -f $L/follow.start && -f $FLOG ]] && (($(count "$RECV_CLOSE") >= receivers)); do
       [[ -f $L/follow.rc ]] && { echo "inner-rel.sh: follow exited during receive: $(cat "$L/follow.rc")" >&2; exit 1; }
       ((SECONDS < deadline)) || { echo "inner-rel.sh: receive timeout" >&2; exit 1; }
       sleep 0.5
     done
     # the receive's own exit follows its close within milliseconds
-    until (($(count "$RECV_END") >= N)) || ((SECONDS >= deadline)); do sleep 0.2; done
+    until (($(count "$RECV_END") >= receivers)) || ((SECONDS >= deadline)); do sleep 0.2; done
     s0=$(head -1 "$L/spool.tsv" | cut -d' ' -f2)
     echo "follow_start=$(cat "$L/follow.start")"
     echo "recv_close_n=$(count "$RECV_CLOSE")"
@@ -120,19 +178,26 @@ case $cmd in
     date +%s.%N
     pgcopydb stream sentinel set apply --dir "$D" 2>>"$L/sentinel.log"
     ;;
+  wait-live)
+    wait_follow "$2"
+    ;;
   wait-exit)
-    deadline=$((SECONDS + ${2:?SECS}))
-    until [[ -f $L/follow.rc ]]; do
-      ((SECONDS < deadline)) || { echo "inner-rel.sh: apply timeout" >&2; exit 1; }
-      sleep 0.5
-    done
-    read -r rc t <"$L/follow.rc"
-    echo "follow_rc=$rc"
-    echo "exit_t=$t"
+    wait_follow "$2"
     echo "apply_wake_first_t=$(first "$APPLY_WAKE")"
     echo "apply_wake_last_t=$(last "$APPLY_WAKE")"
     echo "recv_close_n_total=$(count "$RECV_CLOSE")"
-    if ((N > 1)); then
+    if ((parallel)); then
+      echo "apply_end_n=$(count "$PARALLEL_END")"
+      echo "apply_end_t=$(last "$PARALLEL_END")"
+      done_lsn=$(sed -n 's/.*WAL workers reached endpos \([0-9A-F/]*\),.*/\1/p' "$FLOG")
+      echo "apply_supervisor_endpos=$done_lsn"
+      worker_stats=$(awk -v wake="$APPLY_WAKE" 'index($0, wake) { applying = 1 }
+        applying && index($0, "Worker stats: worker=")' "$FLOG")
+      worker_ids=$(sed -n 's/.*Worker stats: worker=\([0-9][0-9]*\) .*/\1/p' <<<"$worker_stats" | sort -nu | paste -sd, -)
+      echo "worker_end_ids=$worker_ids"
+      echo "apply_pse_n=$(grep -c . <<<"$worker_stats" || true)"
+      echo "apply_pse_t=$(grep . <<<"$worker_stats" | epochs | sort -n | tail -1 || true)"
+    elif ((N > 1)); then
       # the supervisor logs each worker at endpos; its own pid also logs the
       # final apply pipeline_state_end, which the per-worker count leaves out
       sup=$(sed -n 's/^[^ ]* [^ ]* \([0-9]*\) .*Running pgcopydb version.*/\1/p' "$FLOG" | head -1)

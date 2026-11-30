@@ -22,16 +22,21 @@ jq -rn --arg noresult "$noresult" --arg ref "${REF_VARIANT:-V26-1}" '
   def spread: if .med != null and .med > 0 and (.max - .min) / .med > 0.10 then "  SPREAD \(((.max - .min) / .med * 100) | round)%" else "" end;
   # time-like metrics: lower is better; rates: higher is better
   def rate: test("_(mbps|txn_s|rows_s)$");
+  def profile: [.workload, .txns, .full_size, .dst_cpus, .image_cand_id,
+                (.receive_boundary // 0), (.t_drop_trigger // 0), (.trace_overlap // 0)];
   [inputs | . + { dir: (input_filename | split("/") | .[-2]), superseded: (input_filename | test("\\.prev-[0-9]+/result\\.json$")) }] as $all
   # the reference first, then every other variant the results hold
   | ($all | map(.variant) | unique) as $found
   | ([$ref | select(. as $r | $found | index($r))] + ($found - [$ref])) as $vs
   | ($all | map(select(.valid and (.superseded | not)))) as $ok
-  | ($ok | group_by([.workload, .txns, .full_size])[] |
+  | ($ok | map(select((.live_rate // 0) == 0)) | group_by(profile)[] |
       .[0] as $g
       | stats("wal_mb") as $w
-      | "== workload \($g.workload), txns \($g.txns), \(if $g.full_size == 1 then "full size" else "NOT full size (a setting differs from the defaults)" end), WAL \($w.med | f) MB [\($w.min | f)..\($w.max | f)]\($w | spread), valid runs \(length)",
-        "   attempts: " + ([$vs[] as $v | ($all | map(select(.workload == $g.workload and .txns == $g.txns and .full_size == $g.full_size and .variant == $v)) | length) as $a
+      | "== workload \($g.workload), txns \($g.txns), target CPUs \($g.dst_cpus // "-"), candidate \($g.image_cand_id // "-"), \(if $g.full_size == 1 then "full size" else "NOT full size (a setting differs from the defaults)" end), WAL \($w.med | f) MB [\($w.min | f)..\($w.max | f)]\($w | spread), valid runs \(length)",
+        (if $g.receive_boundary == 1 then "   receive-boundary check" else empty end),
+        (if $g.t_drop_trigger == 1 then "   workload T with trigger dropped" else empty end),
+        (if $g.trace_overlap == 1 then "   instrumented overlap trace" else empty end),
+        "   attempts: " + ([$vs[] as $v | ($all | map(select(profile == ($g | profile) and .variant == $v)) | length) as $a
           | select($a > 0) | "\($v) \($a)"] | join(", ")),
         (["receive", "apply"][] as $p
           | "-- \($p) phase",
@@ -46,7 +51,7 @@ jq -rn --arg noresult "$noresult" --arg ref "${REF_VARIANT:-V26-1}" '
                     + (if $s.n < ($vr | length) then " of \($vr | length) runs, \(($vr | length) - $s.n) without a value" else "" end)
                     + ($s | spread)),
                 (($runs | map(select(.variant == $ref)) | stats($k)) as $b
-                  | select($b.n > 0 and ($m == "s" or $m == "mbps" or $m == "cpu_runner_s"))
+                  | select($b.n > 0 and ($m == "s" or $m == "mbps" or $m == "txn_s" or $m == "rows_s" or $m == "cpu_runner_s"))
                   | ($vs[] | select(. != $ref)) as $v | ($runs | map(select(.variant == $v)) | stats($k)) as $s
                     | select($s.n > 0 and $b.med > 0)
                     | "     ratio \($v)/\($ref): medians \($s.med / $b.med | f), conservative "
@@ -56,6 +61,12 @@ jq -rn --arg noresult "$noresult" --arg ref "${REF_VARIANT:-V26-1}" '
         "-- extras (medians)",
         ($vs[] as $v | map(select(.variant == $v)) | select(length > 0)
           | "     \($v): receive_exit_s \(stats("receive_exit_s").med | f), spool_first_growth_s \(stats("spool_first_growth_s").med | f), apply_wake_s \(stats("apply_wake_s").med | f), apply_pse_s \(stats("apply_pse_s").med | f), exit_s \(stats("exit_s").med | f), rows_workload \(stats("rows_workload").med | f), rows_applied \(stats("rows_applied").med | f)")),
+    "== live lag diagnostics",
+    ($ok[] | select((.live_rate // 0) > 0)
+      | "   \(.label): \(.variant), requested \(.live_rate) TPS, achieved \(.live_tps) TPS, reference \(.live_reference_tps) TPS, \(.live_lag | length) samples"),
+    "== per-run dispatcher and worker statistics",
+    ($ok[] | select(.phase2_stats.dispatcher != null)
+      | "   \(.label): \(.phase2_stats | tojson)"),
     "== runs left out or flagged",
     ($all[] | select((.valid | not) or .superseded)
       | "   \(.dir) \(.variant) \(.workload) txns=\(.txns)" + (if .superseded then " superseded" else "" end) + ": " +

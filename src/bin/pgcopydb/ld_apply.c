@@ -27,6 +27,7 @@
 #include "ld_spool.h"
 #include "ld_store.h"
 #include "ld_stream.h"
+#include "ld_timing.h"
 #include "ld_worker.h"
 #include "lock_utils.h"
 #include "log.h"
@@ -1343,6 +1344,9 @@ typedef struct ApplyWorker
 	double idleSeconds;
 	double waitSeconds;
 	uint64_t forcedCommits;
+	CdcTiming timing;
+	uint64_t largeStart;
+	uint64_t largeEndLSN;
 } ApplyWorker;
 
 
@@ -1352,6 +1356,11 @@ worker_commit(ApplyWorker *worker)
 	if (!stream_apply_group_commit(worker->context))
 	{
 		return false;
+	}
+	if (worker->largeEndLSN != 0 && worker->context->previousLSN >= worker->largeEndLSN)
+	{
+		cdc_timing_span(&worker->timing, "large", worker->largeStart);
+		worker->largeEndLSN = 0;
 	}
 	worker->lastSent = feGetCurrentTimestamp();
 	return shared_publish(worker->progress, worker->context->previousLSN);
@@ -1529,12 +1538,21 @@ worker_waits(ApplyWorker *worker, bool raise)
 
 
 static bool
-worker_send(ApplyWorker *worker)
+worker_send(ApplyWorker *worker, int groupRows)
 {
 	StreamApplyContext *context = worker->context;
 	SpoolIndexRecord *record = &worker->reader.record;
 	ApplyTxnState state;
 
+	if (worker->timing.file != NULL && record->changes > (uint64_t) groupRows)
+	{
+		/* A TRUNCATE can roll back and replay the group before it commits. */
+		if (worker->largeEndLSN == 0)
+		{
+			worker->largeStart = cdc_timing_now(&worker->timing);
+		}
+		worker->largeEndLSN = Max(worker->largeEndLSN, record->endLSN);
+	}
 	shared_store(&worker->progress->sendingSeq, record->seq);
 	if (!context->groupOpen)
 	{
@@ -1575,6 +1593,8 @@ worker_send(ApplyWorker *worker)
 static void
 worker_pause(ApplyWorker *worker, bool waiting)
 {
+	uint64_t idleStart = worker->timing.file != NULL && !waiting
+						 ? cdc_timing_now(&worker->timing) : 0;
 	int64_t start = feGetCurrentTimestamp();
 	pg_usleep(1000L);
 	double elapsed = (feGetCurrentTimestamp() - start) / 1000000.0;
@@ -1585,6 +1605,10 @@ worker_pause(ApplyWorker *worker, bool waiting)
 	else
 	{
 		worker->idleSeconds += elapsed;
+		if (worker->timing.file != NULL)
+		{
+			cdc_timing_span(&worker->timing, "idle", idleStart);
+		}
 	}
 }
 
@@ -1655,6 +1679,7 @@ worker_loop(ApplyWorker *worker)
 	FollowShared *shared = worker->specs->shared;
 	ApplyGroupLimits limits = apply_group_limits();
 	bool loadedTarget = false;
+	bool checkedTiming = false;
 
 	for (;;)
 	{
@@ -1665,6 +1690,11 @@ worker_loop(ApplyWorker *worker)
 		}
 		bool stopping = stream_apply_stopping() || shared_load(&shared->stop) != 0;
 		bool go = shared_load(&shared->go) != 0;
+		if (!checkedTiming && go)
+		{
+			cdc_timing_open(&worker->timing, worker->index);
+			checkedTiming = true;
+		}
 		bool running = !stopping && go && shared_load(&shared->holdGeneration) == 0 &&
 					   shared_load(&shared->finishLSN) == 0;
 		if (running && !loadedTarget)
@@ -1775,7 +1805,7 @@ worker_loop(ApplyWorker *worker)
 
 			case WORKER_SEND:
 			{
-				if (!worker_send(worker))
+				if (!worker_send(worker, limits.rows))
 				{
 					return false;
 				}
@@ -1848,10 +1878,13 @@ stream_apply_worker(StreamSpecs *specs, unsigned int index,
 	{
 		if (!worker_can_finish(&worker))
 		{
+			cdc_timing_close(&worker.timing, false);
 			return false;
 		}
 		shared_store(&worker.progress->finished, 1);
 	}
+	cdc_timing_close(&worker.timing, success && worker.finished && worker.largeEndLSN ==
+					 0);
 	return success;
 }
 

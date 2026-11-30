@@ -9,6 +9,7 @@
 
 #include "ld_dispatch.h"
 #include "ld_stream.h"
+#include "ld_timing.h"
 #include "log.h"
 #include "signals.h"
 #include "string_utils.h"
@@ -901,6 +902,7 @@ typedef struct DispatchState
 	unsigned int batchCount;
 	char batch[DISPATCH_BATCH_MAX * SPOOL_ASSIGNMENT_RECORD_MAX];
 	double waitSeconds[DISPATCH_WAIT_COUNT];
+	CdcTiming timing;
 	uint64_t syncCount;
 	double syncSeconds;
 	uint64_t directorySyncCount;
@@ -1032,8 +1034,34 @@ dispatch_stopping(const DispatchState *state)
 
 
 static bool
+dispatch_timing_finished(const DispatchState *state)
+{
+	const FollowShared *shared = state->options->shared;
+	if (getppid() != state->parent || get_current_signal(0) != 0 ||
+		shared_load(&shared->stop) == 0 || shared_load(&shared->finishLSN) == 0)
+	{
+		return false;
+	}
+	for (unsigned int worker = 0; worker < state->options->workerCount; worker++)
+	{
+		if (shared_load(&shared->workers[worker].finished) == 0)
+		{
+			return false;
+		}
+	}
+	return true;
+}
+
+
+static bool
 dispatch_pause(DispatchState *state, DispatchWaitReason reason)
 {
+	static const char *const events[DISPATCH_WAIT_COUNT] = {
+		[DISPATCH_BUDGET] = "wait\tbudget",
+		[DISPATCH_BARRIER] = "wait\tbarrier",
+		[DISPATCH_EMPTY] = "wait\tempty_index",
+		[DISPATCH_CUT] = "wait\tcut"
+	};
 	if (!dispatch_flush(state))
 	{
 		return false;
@@ -1045,10 +1073,16 @@ dispatch_pause(DispatchState *state, DispatchWaitReason reason)
 	}
 	if (!dispatch_stopping(state))
 	{
+		uint64_t waitStart = state->timing.file != NULL ? cdc_timing_now(&state->timing) :
+							 0;
 		instr_time start;
 		INSTR_TIME_SET_CURRENT(start);
 		pg_usleep(1000L);
 		state->waitSeconds[reason] += dispatch_elapsed(start);
+		if (state->timing.file != NULL)
+		{
+			cdc_timing_span(&state->timing, events[reason], waitStart);
+		}
 	}
 	return true;
 }
@@ -1755,9 +1789,14 @@ dispatch_run(const DispatchRunOptions *options)
 	{
 		state.publishedSeq = recovery.lastSeq;
 		shared_store(&options->shared->assignedSeq, recovery.lastSeq);
+		cdc_timing_open(&state.timing, -1);
 		ok = dispatch_loop(&state, &recovery);
 	}
 
+	if (state.timing.file != NULL)
+	{
+		cdc_timing_close(&state.timing, ok && dispatch_timing_finished(&state));
+	}
 	dispatch_log_stats(&state);
 	dispatch_close(&state);
 	return ok;

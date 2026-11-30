@@ -25,6 +25,7 @@ derived=$(awk -F, '
   }
   {
     p = $2
+    if (p == "live" && $3 == "host" && $4 == "host_cpu_pct") { hsum[p] += $6; hn[p]++ }
     if (p != "receive" && p != "apply") next
     n[p, $1] = 1
     if ($3 == "run" && $4 == "mem_bytes" && $6 > mem[p]) mem[p] = $6
@@ -99,36 +100,118 @@ derived=$(awk -F, '
     print "spill_bytes_receive=" spill["receive_end"]
     print "spool_mb_receive_end=" (num(sp["receive_end"]) ? sprintf("%.1f", sp["receive_end"] / 1048576) : "")
     print "runner_mem_peak_cg_mb=" (num(m["apply_end", "run", "mem_peak"]) ? sprintf("%.1f", m["apply_end", "run", "mem_peak"] / 1048576) : "")
+    print "live_host_cpu_pct=" (hn["live"] ? sprintf("%.0f", hsum["live"] / hn["live"]) : "")
+    print "live_marks_ok=" (num(m["live_start", "run", "cpu_usec"]) && num(m["live_end", "run", "cpu_usec"]) ? 1 : 0)
   }' "$rd/run.env" "$rd/marks.csv" "$rd/samples.csv")
 
-{ cat "$rd/run.env"; echo "$derived"; } | jq -Rn '
+stats='null'
+if [[ -f $rd/logs/follow.log ]]; then
+  relations=''
+  [[ ! -f $rd/relation-oids.txt ]] || relations=$(cat "$rd/relation-oids.txt")
+  stats=$(jq -Rn --arg relations "$relations" '
+    def values: [scan("(?<key>[a-z_]+)=(?<value>[0-9]+(?:\\.[0-9]+)?)")
+      | {key: .[0], value: (.[1] | tonumber)}] | from_entries;
+    ($relations | split("\n") | map(select(contains("|")) | split("|") | {key: .[0], value: .[1]})
+      | from_entries) as $names
+    | reduce inputs as $line ({awake:false, dispatchers:[], workers:[], table_writers:[]};
+        if ($line | contains("The pgcopydb sentinel has enabled applying changes")) then .awake = true
+        elif .awake then
+          if ($line | contains("Dispatcher stats: ")) then .dispatchers += [$line | values]
+          elif ($line | contains("Worker stats: ")) then .workers += [$line | values]
+          elif ($line | contains("Dispatcher table writers: ")) then .table_writers +=
+            [$line | values | . + {relation: $names[(.oid | tostring)]}]
+          else . end
+        else . end)
+    | {dispatcher: (if (.dispatchers | length) == 1 then .dispatchers[0] else null end),
+       workers: (.workers | sort_by(.worker)), table_writers: (.table_writers | sort_by(.oid)), overlap: null}
+  ' <"$rd/logs/follow.log")
+fi
+
+overlap=null
+if grep -Fxq 'trace_overlap=1' "$rd/run.env"; then
+  n=$(sed -n 's/^n=//p' "$rd/run.env")
+  if measured=$(python3 "$(dirname "$0")/overlap-rel.py" "$rd/logs/timing" "$n" 2>"$rd/overlap.log"); then
+    overlap=$measured
+  fi
+fi
+live_lag='[]'
+if [[ -f $rd/live-lag.csv ]]; then
+  live_lag=$(jq -Rn '[inputs | select(startswith("epoch_s,") | not) | split(",")
+    | {epoch_s: (.[0] | tonumber? // null), source_flush_lsn: .[1], replay_lsn: .[2],
+       apply_lag_bytes: (.[3] | tonumber? // null)}]' <"$rd/live-lag.csv")
+fi
+
+{ cat "$rd/run.env"; echo "$derived"; } | jq -Rn --argjson stats "$stats" --argjson overlap "$overlap" --argjson lag "$live_lag" '
   def hex: ascii_downcase | explode | reduce .[] as $c (0; . * 16 + (if $c >= 97 then $c - 87 else $c - 48 end));
   def lsn: split("/") | (.[0] | hex) * 4294967296 + (.[1] | hex);
   def lsns: if type == "string" and . != "" then split(",") | map(lsn) else [] end;
+  def has_counts($names): . as $row | all($names[]; ($row[.] | type) == "number" and $row[.] >= 0);
   [inputs | select(test("^[a-z_0-9]+=")) | capture("^(?<k>[a-z_0-9]+)=(?<v>.*)$")]
   | map({(.k): (if .v == "" then null else (.v | tonumber? // .) end)}) | add
   | . as $r
   | (($r.endpos // "") | if test("^[0-9A-Fa-f]+/[0-9A-Fa-f]+$") then lsn else null end) as $end
   | ($r.variant == "RL") as $rl
+  | (($r.live_rate // 0) > 0) as $live
+  | ($r.follow_mode == "performance" and $r.n > 1) as $parallel
+  | (if $parallel then 1 else $r.n end) as $receivers
   | [ (if $r.rc != 0 then "exit status \($r.rc)" else empty end),
-      (if $r.receive_marks_ok != 1 then "receive CPU marks missing" else empty end),
+      (if ($live | not) and $r.receive_marks_ok != 1 then "receive CPU marks missing" else empty end),
       (if $r.sampler == "dead" then "sampler died" else empty end),
       (if $r.disk_abort != null then "disk abort" else empty end),
       (if ($r.wal_bytes | type) != "number" or $r.wal_bytes <= 0 then "WAL bytes \($r.wal_bytes // "missing")" else empty end),
-      (if $r.pgbench_txns != $r.txns then "pgbench ran \($r.pgbench_txns // "no") of \($r.txns) transactions" else empty end),
+      (if ($live | not) and $r.pgbench_txns != $r.txns then "pgbench ran \($r.pgbench_txns // "no") of \($r.txns) transactions" else empty end),
       (if $r.cleanup_rc != 0 then "stream cleanup exited \($r.cleanup_rc // "-")" else empty end),
       (if [$r.slots_left, $r.publications_left, $r.origins_left] != ["0,0", "0,0", "0,0"]
        then "cleanup left slots \($r.slots_left // "-"), publications \($r.publications_left // "-"), origins \($r.origins_left // "-") (source,target)" else empty end),
-      (if $rl then
+      (if $live then
+         (if $r.compare != "pass" or $r.follow_rc != 0 then "live follow or data comparison failed" else empty end),
+         (if $r.init_senders != 1 or $r.slots != 1 or $r.init_origins != $r.n then "live topology did not match one slot and the requested origins" else empty end),
+         (if $r.live_marks_ok != 1 then "live CPU marks missing" else empty end),
+         (if ($r.pgbench_txns // 0) <= 0 or ($r.live_tps | type) != "number" or
+              (($r.live_rate > $r.live_reference_tps) != ($r.live_tps > $r.live_reference_tps)) or
+              $r.live_tps == $r.live_reference_tps
+          then "live producer did not achieve the requested side of reference TPS" else empty end),
+         (if ($lag | map(select(.apply_lag_bytes != null)) | length) < 2 or
+              any($lag[]; .epoch_s == null or (.apply_lag_bytes != null and .apply_lag_bytes < 0)) or
+              ($lag | map(.epoch_s)) != ($lag | map(.epoch_s) | sort | unique)
+          then "live lag has missing, negative or out-of-order measurements" else empty end)
+       elif $rl then
          (if $r.rl_rc != 0 then "pg_recvlogical exited \($r.rl_rc // "-")" else empty end),
          # a drain that read nothing exits 0 in no time and would read as the fastest receive
          (if ($r.rl_bytes | type) != "number" or $r.rl_bytes <= 0 then "the drain wrote \($r.rl_bytes // "no") bytes" else empty end)
        else
          (if $r.compare != "pass" then "compare data: \($r.compare // "not run")" else empty end),
          (if $r.follow_rc != 0 then "follow exited \($r.follow_rc // "-")" else empty end),
-         (if $r.recv_close_n != $r.n then "\($r.recv_close_n // 0) of \($r.n) receives reached endpos" else empty end),
-         (if ($r.recv_close_n_total // $r.n) != $r.n then "\($r.recv_close_n_total) receive endpos lines, a receive ran again" else empty end),
-         (if $r.apply_end_n != $r.n then "\($r.apply_end_n // 0) of \($r.n) applies reached endpos" else empty end),
+         (if $r.recv_close_n != $receivers then "\($r.recv_close_n // 0) of \($receivers) receives reached endpos" else empty end),
+         (if ($r.recv_close_n_total // $receivers) != $receivers then "\($r.recv_close_n_total) receive endpos lines, a receive ran again" else empty end),
+         (if $r.apply_end_n != $receivers then "\($r.apply_end_n // 0) of \($receivers) applies reached endpos" else empty end),
+         (if $parallel and
+             ($r.init_senders != 1 or $r.slots != 1 or $r.init_origins != $r.n or
+              $r.apply_supervisor_endpos != $r.endpos or
+              $r.apply_pse_n != $r.n or
+              ($r.worker_end_ids | tostring) != ([range($r.n) | tostring] | join(",")))
+          then "missing single-slot topology or worker completion evidence" else empty end),
+         (if $r.receive_boundary == 1 and
+             [$r.boundary_before, $r.boundary_after, $r.boundary_commit, $r.boundary_applied] != [1,1,1,1]
+          then "incomplete receive-only boundary proof" else empty end),
+         (if $parallel and $r.expect_phase2_stats == 1 and
+              ((($stats.dispatcher | has_counts(["empty_index_s", "budget_s", "barrier_s", "cut_s",
+                   "assignment_syncs", "assignment_sync_s", "directory_syncs", "directory_sync_s", "map_peak"])) | not) or
+               ($stats.dispatcher.rss_kib // 0) <= 0 or ($stats.workers | map(.worker)) != [range($r.n)] or
+               any($stats.workers[]; has_counts(["target_commits", "idle_s", "wait_s", "forced_commits"]) | not) or
+               any($stats.table_writers[]; .relation == null or (.transactions // 0) <= 0))
+          then "missing dispatcher, worker or relation statistics" else empty end),
+         (if $r.trace_overlap == 1 and $overlap == null then "requested overlap trace incomplete" else empty end),
+         (if $r.workload == "T" then
+           (if ($r.t_source_rows // 0) <= 0 or $r.t_target_rows != $r.t_source_rows
+            then "workload T did not insert matching nonzero barrier-table rows" else empty end),
+           (if [$r.t_source_trigger, $r.t_target_trigger] != (if $r.t_drop_trigger == 1 then [null,null] else ["A","A"] end)
+            then "workload T source/target trigger state differs from the requested control" else empty end),
+           (if $parallel and (($stats.dispatcher.barrier_s | type) != "number" or
+               ($r.t_drop_trigger == 1 and $stats.dispatcher.barrier_s != 0) or
+               ($r.t_drop_trigger == 0 and $stats.dispatcher.barrier_s <= 0))
+            then "workload T barrier seconds do not match the requested control" else empty end)
+          else empty end),
          (if $r.apply_marks_ok != 1 then "apply CPU marks missing" else empty end),
          (if $r.rows_match != 1 then "rows applied \($r.rows_applied // "-") differ from the workload rows \($r.rows_workload // "-")" else empty end),
          (if $r.recv_dst_rows != 0 then "target rows changed by \($r.recv_dst_rows // "unknown") during receive: apply was not off" else empty end),
@@ -138,18 +221,23 @@ derived=$(awk -F, '
          # a build that ignores PGCOPYDB_FOLLOW_MODE writes the SQLite layout and no segment
          (if $r.follow_mode == "performance" and ($r.spool_segments // 0) < 1
           then "no cdc/*.seg file after receive: the build did not run performance mode" else empty end),
-         (($r.recv_flush_lsns | lsns) as $f
-          | (if $end == null or ($f | length) != $r.n or any($f[]; . < $end)
-             then "spool flush LSNs \($r.recv_flush_lsns // "-") do not all cover endpos \($r.endpos // "-")" else empty end))
+         ((if $parallel then $r.recv_local_flush_lsn else $r.recv_flush_lsns end) as $flush
+          | ($flush | lsns) as $f
+          | (if $end == null or ($f | length) != $receivers or any($f[]; . < $end)
+             then "spool flush LSNs \($flush // "-") do not all cover endpos \($r.endpos // "-")" else empty end)),
+         (if $parallel and ($r.recv_flush_lsns | lsns | length) != 1
+          then "missing receiver feedback LSN" else empty end)
        end) ] as $dq
   # the phases the variant has: RL never applies, so a missing apply reading is
   # not a missing reading
-  | (if $rl then ["receive"] else ["receive", "apply"] end) as $phases
+  | (if $live then ["live"] elif $rl then ["receive"] else ["receive", "apply"] end) as $phases
   | (if $r.host_cpu_limit == "off" then []
      elif any($phases[]; $r[. + "_host_cpu_pct"] == null) then ["no host CPU reading"]
      else [ ($phases[] as $p | $r[$p + "_host_cpu_pct"] as $h
        | select($h > ($r.host_cpu_limit // 400)) | "host CPU outside the VM \($h)% during \($p), limit \($r.host_cpu_limit // 400)%") ] end) as $host
   | . + { disqualified: $dq,
+          live_lag: (if $live then $lag else null end),
+          phase2_stats: (if $parallel and $stats != null then $stats + {overlap: $overlap} else null end),
           contended_by: ((if .contended == 1 then ["containers \(.others)"] else [] end)
             + (if (.machines // "") != "" then ["podman machines \(.machines)"] else [] end) + $host),
           cleanup_ok: ([.slots_left, .publications_left, .origins_left] == ["0,0", "0,0", "0,0"]),
@@ -157,5 +245,5 @@ derived=$(awk -F, '
           full_size: (if .full_size == 1 and ([.src_cpus, .dst_cpus, .pod_cpus, .image_v26, .image_v27, .stage0, .big_in] | all(. != null))
             then 1 else 0 end) }
   | . + { contended: ((.contended_by | length) > 0) }
-  | . + { valid: (($dq | length) == 0 and (.contended | not) and .receive_s != null
-                  and ($rl or .apply_s != null)) }'
+  | . + { valid: (($dq | length) == 0 and (.contended | not) and
+                  ($live or (.receive_s > 0 and ($rl or .apply_s > 0)))) }'
