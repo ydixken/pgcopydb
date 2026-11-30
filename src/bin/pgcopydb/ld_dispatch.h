@@ -69,6 +69,7 @@ typedef struct DispatchRunOptions
 {
 	const char *dirname;
 	FollowShared *shared;
+	pid_t parent;
 	unsigned int workerCount;
 	int groupMaxTxns;
 	int groupMaxRows;
@@ -106,5 +107,7 @@ bool dispatch_log_next(DispatchLogReader *reader, uint64_t publishedSeq,
 					   SpoolAssignmentRecord *record, bool *found);
 void dispatch_log_close(DispatchLogReader *reader);
 bool dispatch_run(const DispatchRunOptions *options);
+bool dispatch_checkpoint_bound(const char *dirname, uint64_t watermark,
+							   unsigned int workerCount, uint64_t *assignedSeq);
 
 #endif

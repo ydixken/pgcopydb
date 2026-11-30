@@ -234,7 +234,7 @@ static char *sourceDBcreateTableDDLs[] = {
 	"  id integer primary key check (id = 1), "
 	"  startpos pg_lsn, endpos pg_lsn, apply bool, "
 	"  write_lsn pg_lsn, flush_lsn pg_lsn, "
-	"  replay_lsn pg_lsn)",
+	"  replay_lsn pg_lsn, required_origins blob)",
 
 	"create table cdc_files("
 	"  id integer primary key, filename text unique, timeline integer, "
@@ -1696,6 +1696,7 @@ catalog_upgrade_schema(DatabaseCatalog *catalog)
 	}
 	columns[] = {
 		{ "s_index", "isreplident", "bool default false" },
+		{ "sentinel", "required_origins", "blob" },
 		{ "s_table_chksum", "status", "text" },
 		{ "s_table_chksum", "error", "text" },
 		{ "s_table_chksum", "start_time_epoch", "integer" },

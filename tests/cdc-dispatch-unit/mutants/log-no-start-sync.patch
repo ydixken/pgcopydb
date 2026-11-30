@@ -5,8 +5,8 @@
  		log_error("Failed to truncate assignment log \"%s\": %m", reader.filename);
  		ok = false;
  	}
--	if (ok)
-+	if (ok && torn)
+-	if (ok && repair)
++	if (ok && repair && torn)
  	{
  		ok = dispatch_sync(options, reader.fd, reader.filename, false, reader.offset);
  	}

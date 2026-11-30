@@ -1,0 +1,18 @@
+# check: a later commit on the first worker cannot cross the second worker's hole
+--- a/src/bin/pgcopydb/ld_checkpoint.c
++++ b/src/bin/pgcopydb/ld_checkpoint.c
+@@ -178,8 +178,12 @@
+ 		}
+ 
+ 		const SpoolAssignmentRecord *assignment = &cursor->assignment;
+-		if (assignment->seq > assignedSeq ||
+-			assignment->endLSN > progress[assignment->worker].progress)
++		uint64_t published = progress[0].progress;
++		for (unsigned int i = 1; i < workerCount; i++)
++		{
++			published = Max(published, progress[i].progress);
++		}
++		if (assignment->seq > assignedSeq || assignment->endLSN > published)
+ 		{
+ 			break;
+ 		}

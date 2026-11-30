@@ -256,6 +256,7 @@ typedef struct SpoolReader
 	uint64_t nextSeq;           /* of the next record, which names the next segment */
 	char indexFilename[MAXPGPATH];
 	int indexFd;
+	bool indexOnly;
 	bool missingFile;           /* an index or segment vanished during this read */
 	bool missingPrefix;         /* the first retained index starts after the requested prefix */
 	uint64_t indexOffset;       /* of the next record to read from the file */
@@ -321,6 +322,7 @@ bool spool_relation_cursor_advance(SpoolRelationCursor *cursor,
 void spool_relation_cursor_close(SpoolRelationCursor *cursor);
 
 bool spool_reader_open(SpoolReader *reader, const char *dirname, uint64_t after);
+bool spool_reader_open_index(SpoolReader *reader, const char *dirname, uint64_t after);
 bool spool_reader_next(SpoolReader *reader, bool *found);
 bool spool_reader_frame(SpoolReader *reader, struct StreamContext *context,
 						const char **message, uint32_t *length, bool *done);

@@ -15,6 +15,7 @@
 #include "pgsql.h"
 #include "schema.h"
 #include "string_utils.h"
+#include "ld_checkpoint.h"
 #include "ld_pgoutput.h"
 #include "ld_shared.h"
 #include "ld_spool.h"
@@ -1043,6 +1044,14 @@ bool follow_get_sentinel(StreamSpecs *specs,
 						 CopyDBSentinel *sentinel,
 						 bool verbose);
 bool follow_main_loop(CopyDataSpec *copySpecs, StreamSpecs *streamSpecs);
+bool follow_supervise_single_slot(CopyDataSpec *copySpecs, StreamSpecs *streamSpecs);
+bool follow_single_slot_read_checkpoint(StreamSpecs *specs,
+										FollowCheckpoint *checkpoint,
+										CopyDBSentinel *sentinel);
+bool sentinel_get_checkpoint(DatabaseCatalog *catalog, unsigned int workerCount,
+							 FollowCheckpoint *checkpoint);
+bool sentinel_store_checkpoint(DatabaseCatalog *catalog, unsigned int workerCount,
+							   const FollowCheckpoint *checkpoint, bool *stored);
 
 bool followDB(CopyDataSpec *copySpecs, StreamSpecs *streamSpecs);
 

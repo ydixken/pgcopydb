@@ -412,6 +412,13 @@ stream_uses_raw_spool(StreamSpecs *specs)
 bool
 stream_check_in_out(StreamSpecs *specs)
 {
+	if (specs->shared != NULL && specs->walSupervisor > 0 &&
+		getppid() != specs->walSupervisor)
+	{
+		log_error("Parent process %d exited during receive", specs->walSupervisor);
+		return false;
+	}
+
 	if (specs->stdIn)
 	{
 		char buf[0];
@@ -659,8 +666,16 @@ stream_init_timeline(StreamSpecs *specs, LogicalStreamClient *stream)
 		 */
 		if (!spoolWasOpen)
 		{
-			(void) pipeline_state_start(specs->sourceDB, "receive",
-										specs->startpos);
+			bool started = pipeline_state_start(specs->sourceDB, "receive",
+												specs->startpos);
+			if (specs->shared != NULL)
+			{
+				if (!started)
+				{
+					return false;
+				}
+				shared_store(&specs->shared->receiveReady, 1);
+			}
 		}
 
 		return true;
@@ -1900,6 +1915,11 @@ stream_sync_sentinel(LogicalStreamContext *context)
 {
 	StreamContext *privateContext = (StreamContext *) context->private;
 	CopyDBSentinel sentinel = { 0 };
+	StreamSpecs *specs = privateContext->specs;
+	if (specs != NULL && specs->shared != NULL && !stream_check_in_out(specs))
+	{
+		return false;
+	}
 
 	if (!sentinel_sync_recv(privateContext->sourceDB,
 							context->tracking->written_lsn,

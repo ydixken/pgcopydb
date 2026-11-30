@@ -24,6 +24,8 @@ typedef struct FollowShared
 	uint64_t confirmLSN;
 	uint64_t assignedSeq;
 	uint64_t lowWaterMark;
+	uint64_t startReceive;
+	uint64_t receiveReady;
 	uint64_t go;
 	uint64_t endpos;
 	uint64_t holdGeneration;

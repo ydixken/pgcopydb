@@ -2264,39 +2264,12 @@ spool_tail_close(SpoolTail *tail)
 }
 
 
-/*
- * spool_tail_read opens segment seq, reads its header, the last valid record
- * of its index file, and the first valid record above it, which names a
- * transaction that a cut at that offset drops.
- */
 static bool
-spool_tail_read(SpoolTail *tail, const char *dirname, uint64_t seq, bool indexed)
+spool_tail_read_index(SpoolTail *tail)
 {
 	struct stat st = { 0 };
 	char bytes[SPOOL_READER_CHUNK * SPOOL_INDEX_RECORD_SIZE];
 	uint64_t done = 0;
-
-	*tail = (SpoolTail) {
-		.segment = { .fd = -1 },
-		.indexFd = -1
-	};
-
-	sformat(tail->segment.filename, MAXPGPATH, "%s/%016" PRIX64 ".seg", dirname, seq);
-	sformat(tail->index, MAXPGPATH, "%s/%016" PRIX64 ".idx", dirname, seq);
-
-	if (!spool_file_open(&tail->segment, O_RDWR | O_APPEND) ||
-		!spool_read_header(tail->segment.fd, tail->segment.filename,
-						   &tail->header, &tail->headed))
-	{
-		return false;
-	}
-
-	if (!indexed)
-	{
-		return true;
-	}
-
-	tail->indexFd = open(tail->index, O_RDWR);
 
 	if (tail->indexFd < 0 || fstat(tail->indexFd, &st) != 0)
 	{
@@ -2348,6 +2321,38 @@ spool_tail_read(SpoolTail *tail, const char *dirname, uint64_t seq, bool indexed
 	}
 
 	return true;
+}
+
+
+/*
+ * Read the segment header and keep the first valid index record above a gap
+ * to check what an index cut would drop.
+ */
+static bool
+spool_tail_read(SpoolTail *tail, const char *dirname, uint64_t seq, bool indexed)
+{
+	*tail = (SpoolTail) {
+		.segment = { .fd = -1 },
+		.indexFd = -1
+	};
+
+	sformat(tail->segment.filename, MAXPGPATH, "%s/%016" PRIX64 ".seg", dirname, seq);
+	sformat(tail->index, MAXPGPATH, "%s/%016" PRIX64 ".idx", dirname, seq);
+
+	if (!spool_file_open(&tail->segment, O_RDWR | O_APPEND) ||
+		!spool_read_header(tail->segment.fd, tail->segment.filename,
+						   &tail->header, &tail->headed))
+	{
+		return false;
+	}
+
+	if (!indexed)
+	{
+		return true;
+	}
+
+	tail->indexFd = open(tail->index, O_RDWR);
+	return spool_tail_read_index(tail);
 }
 
 
@@ -3331,29 +3336,50 @@ spool_reader_read(SpoolReader *reader)
 	reader->indexOffset += (uint64_t) reader->chunkCount * SPOOL_INDEX_RECORD_SIZE;
 
 	/* receive synced the definitions of these records before it wrote them */
-	return reader->chunkCount == 0 ||
+	return reader->indexOnly || reader->chunkCount == 0 ||
 		   spool_relation_cursor_read(&reader->relations);
 }
 
 
-/*
- * spool_reader_open opens a reader of the spool of dirname that returns the
- * index records whose end LSN is above after, and never writes.
- */
-bool
-spool_reader_open(SpoolReader *reader, const char *dirname, uint64_t after)
+/* Receive can recreate a lone torn first header only before anything was logged. */
+static bool
+spool_reader_recreatable_first(const char *dirname, bool indexed)
+{
+	char path[MAXPGPATH];
+	struct stat st;
+	sformat(path, sizeof(path), "%s/" SPOOL_RELATION_LOG, dirname);
+	bool empty = stat(path, &st) == 0 ? st.st_size == 0 : errno == ENOENT;
+	if (!empty || !indexed)
+	{
+		return empty;
+	}
+
+	SpoolTail tail = { 0 };
+	spool_path(tail.index, dirname, SPOOL_FIRST_SEQ, ".idx");
+	tail.indexFd = open(tail.index, O_RDONLY);
+	bool read = spool_tail_read_index(&tail);
+	(void) close(tail.indexFd);
+	return read && tail.keep == 0 && !tail.gap;
+}
+
+
+static bool
+spool_reader_open_mode(SpoolReader *reader, const char *dirname, uint64_t after,
+					   bool indexOnly)
 {
 	PQExpBufferData segments;
 	PQExpBufferData indexes;
 	uint64_t start = 0;
 	uint64_t first = UINT64_MAX;
 	int count = 0;
+	bool recreateFirst = false;
 
 	*reader = (SpoolReader) {
-		.after = after,
+		.after = indexOnly ? 0 : after,
 		.nextSeq = SPOOL_FIRST_SEQ,
 		.indexFd = -1,
-		.frames = { .fd = -1 }
+		.frames = { .fd = -1 },
+		.indexOnly = indexOnly
 	};
 
 	initPQExpBuffer(&reader->frames.buffer);
@@ -3361,7 +3387,8 @@ spool_reader_open(SpoolReader *reader, const char *dirname, uint64_t after)
 	initPQExpBuffer(&indexes);
 
 	bool opened = spool_dirname_fits(dirname) &&
-				  spool_relation_cursor_open(&reader->relations, dirname) &&
+				  (indexOnly || spool_relation_cursor_open(&reader->relations,
+														   dirname)) &&
 				  spool_scan(dirname, &segments, &indexes);
 	uint64_t *seqs = spool_seqs(&indexes, &count);
 
@@ -3389,7 +3416,14 @@ spool_reader_open(SpoolReader *reader, const char *dirname, uint64_t after)
 		opened = spool_read_header(fd, path, &header, &headed);
 		(void) close(fd);
 
-		if (opened && !headed)
+		if (opened && !headed && indexOnly && count == 1 &&
+			seqs[i] == SPOOL_FIRST_SEQ && segments.len == sizeof(uint64_t) &&
+			spool_reader_recreatable_first(dirname, true))
+		{
+			recreateFirst = true;
+			break;
+		}
+		if (opened && (!headed || (indexOnly && header.firstSeq != seqs[i])))
 		{
 			log_error("Spool file \"%s\" has no valid header", path);
 			opened = false;
@@ -3403,19 +3437,49 @@ spool_reader_open(SpoolReader *reader, const char *dirname, uint64_t after)
 		first = Min(first, seqs[i]);
 	}
 
+	/* If all indexed segments start after the requested prefix, use the first. */
+	reader->missingPrefix = count > 0 && start == 0 && !recreateFirst;
+
 	/* without an index file, the next record is the first one of the lowest segment */
 	if (count == 0 && spool_lowest(&segments) > 0)
 	{
 		reader->nextSeq = spool_lowest(&segments);
+		if (indexOnly && opened)
+		{
+			SpoolHeader header = { 0 };
+			bool headed = false;
+			opened = spool_segment_header(dirname, reader->nextSeq, &header, &headed);
+			reader->missingPrefix = !headed || header.firstSeq != reader->nextSeq ||
+									header.lastEndLSN > after;
+			if (opened && !headed && reader->nextSeq == SPOOL_FIRST_SEQ &&
+				segments.len == sizeof(uint64_t))
+			{
+				reader->missingPrefix = !spool_reader_recreatable_first(dirname, false);
+			}
+		}
 	}
 
 	termPQExpBuffer(&segments);
 	termPQExpBuffer(&indexes);
 
-	/* below the header of every segment, as after cleanup: the first one */
-	reader->missingPrefix = count > 0 && start == 0;
-	return opened &&
-		   (count == 0 || spool_reader_switch(reader, start > 0 ? start : first));
+	return opened && (recreateFirst || count == 0 ||
+					  spool_reader_switch(reader, start > 0 ? start : first));
+}
+
+
+/* Return index records above after and keep relation data for reading frames. */
+bool
+spool_reader_open(SpoolReader *reader, const char *dirname, uint64_t after)
+{
+	return spool_reader_open_mode(reader, dirname, after, false);
+}
+
+
+/* Start at the segment for after and return all its records for order checks. */
+bool
+spool_reader_open_index(SpoolReader *reader, const char *dirname, uint64_t after)
+{
+	return spool_reader_open_mode(reader, dirname, after, true);
 }
 
 

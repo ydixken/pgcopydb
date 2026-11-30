@@ -13,6 +13,7 @@
 #include "ld_stream.h"
 #include "log.h"
 #include "parsing_utils.h"
+#include "port/pg_bswap.h"
 #include "schema.h"
 #include "string_utils.h"
 
@@ -498,6 +499,224 @@ sentinel_update_replay_lsn_guarded(DatabaseCatalog *catalog, uint64_t replay_lsn
 	(void) semaphore_unlock(&(catalog->sema));
 
 	return updated;
+}
+
+
+static bool
+checkpoint_lsn(sqlite3_stmt *row, int column, uint64_t *lsn)
+{
+	if (sqlite3_column_type(row, column) != SQLITE_TEXT)
+	{
+		return false;
+	}
+
+	const char *text = (const char *) sqlite3_column_text(row, column);
+	return text != NULL && strlen(text) == (size_t) sqlite3_column_bytes(row, column) &&
+		   parseLSN(text, lsn);
+}
+
+
+static bool
+checkpoint_decode(sqlite3_stmt *row, unsigned int workerCount,
+				  FollowCheckpoint *checkpoint, uint64_t *endpos)
+{
+	FollowCheckpoint value = { 0 };
+	uint64_t currentEnd = InvalidXLogRecPtr;
+	if (!checkpoint_lsn(row, 0, &value.lowWaterMark) ||
+		(sqlite3_column_type(row, 1) != SQLITE_NULL && !checkpoint_lsn(row, 1,
+																	   &currentEnd)))
+	{
+		return false;
+	}
+
+	bool hasProof = sqlite3_column_type(row, 2) != SQLITE_NULL;
+	if (hasProof != (value.lowWaterMark != InvalidXLogRecPtr))
+	{
+		return false;
+	}
+	if (hasProof)
+	{
+		uint64_t wire[MAX_WAL_WORKERS];
+		size_t size = workerCount * sizeof(wire[0]);
+		if (sqlite3_column_type(row, 2) != SQLITE_BLOB ||
+			sqlite3_column_bytes(row, 2) != (int) size)
+		{
+			return false;
+		}
+		const void *bytes = sqlite3_column_blob(row, 2);
+		if (bytes == NULL)
+		{
+			return false;
+		}
+		memcpy(wire, bytes, size); /* IGNORE-BANNED, exact blob size checked above */
+		for (unsigned int k = 0; k < workerCount; k++)
+		{
+			value.required[k] = pg_ntoh64(wire[k]);
+		}
+	}
+
+	if (!follow_checkpoint_valid(&value, workerCount))
+	{
+		return false;
+	}
+	*checkpoint = value;
+	*endpos = currentEnd;
+	return true;
+}
+
+
+static bool
+checkpoint_read(DatabaseCatalog *catalog, unsigned int workerCount,
+				FollowCheckpoint *checkpoint, uint64_t *endpos)
+{
+	SQLiteQuery query = { 0 };
+	sqlite3 *db = catalog->db;
+	if (db == NULL || workerCount < 2 || workerCount > MAX_WAL_WORKERS)
+	{
+		return false;
+	}
+	const char *sql =
+		"select replay_lsn, endpos, required_origins from sentinel where id = 1";
+	if (sqlite3_db_readonly(db, "main") == 1)
+	{
+		SQLiteQuery schema = { 0 };
+		if (!catalog_sql_prepare(db, "select 1 from pragma_table_info('sentinel') "
+									 "where name = 'required_origins' collate nocase",
+								 &schema))
+		{
+			return false;
+		}
+		int rc = catalog_sql_step(&schema);
+		if (rc != SQLITE_ROW && rc != SQLITE_DONE)
+		{
+			log_error("Failed to read the sentinel schema in \"%s\": %s",
+					  catalog->dbfile, sqlite3_errmsg(db));
+			(void) catalog_sql_finalize(&schema);
+			return false;
+		}
+		if (!catalog_sql_finalize(&schema))
+		{
+			return false;
+		}
+		if (rc == SQLITE_DONE)
+		{
+			/* A concurrent upgrade must not hide a newly written proof during bootstrap. */
+			sql = "select replay_lsn, endpos, null from sentinel where id = 1 "
+				  "and not exists(select 1 from pragma_table_info('sentinel') "
+				  "where name = 'required_origins' collate nocase)";
+		}
+	}
+	if (!catalog_sql_prepare(db, sql, &query))
+	{
+		return false;
+	}
+	bool ok = catalog_sql_step(&query) == SQLITE_ROW &&
+			  checkpoint_decode(query.ppStmt, workerCount, checkpoint, endpos) &&
+			  catalog_sql_step(&query) == SQLITE_DONE;
+	if (!ok)
+	{
+		log_error("Invalid parallel replay checkpoint in \"%s\": expected a sentinel row "
+				  "with a replay LSN and its proof for %u workers", catalog->dbfile,
+				  workerCount);
+	}
+	return catalog_sql_finalize(&query) && ok;
+}
+
+
+bool
+sentinel_get_checkpoint(DatabaseCatalog *catalog, unsigned int workerCount,
+						FollowCheckpoint *checkpoint)
+{
+	uint64_t endpos = InvalidXLogRecPtr;
+	return checkpoint_read(catalog, workerCount, checkpoint, &endpos);
+}
+
+
+static bool
+checkpoint_write(DatabaseCatalog *catalog, unsigned int workerCount,
+				 const FollowCheckpoint *checkpoint)
+{
+	SQLiteQuery query = { 0 };
+	if (!catalog_sql_prepare(catalog->db, "update sentinel set replay_lsn = ?1, "
+										  "required_origins = ?2 where id = 1", &query))
+	{
+		return false;
+	}
+
+	char lsn[PG_LSN_MAXLENGTH];
+	sformat(lsn, sizeof(lsn), "%X/%X", LSN_FORMAT_ARGS(checkpoint->lowWaterMark));
+	uint64_t wire[MAX_WAL_WORKERS];
+	for (unsigned int k = 0; k < workerCount; k++)
+	{
+		wire[k] = pg_hton64(checkpoint->required[k]);
+	}
+
+	bool ok = sqlite3_bind_text(query.ppStmt, 1, lsn, -1, SQLITE_STATIC) == SQLITE_OK &&
+			  sqlite3_bind_blob(query.ppStmt, 2, wire, (int) (workerCount *
+															  sizeof(wire[0])),
+								SQLITE_STATIC) == SQLITE_OK &&
+			  catalog_sql_step(&query) == SQLITE_DONE && sqlite3_changes(catalog->db) ==
+			  1;
+	if (!ok)
+	{
+		log_error("Failed to update the parallel replay checkpoint in \"%s\": %s",
+				  catalog->dbfile, sqlite3_errmsg(catalog->db));
+	}
+	return catalog_sql_finalize(&query) && ok;
+}
+
+
+bool
+sentinel_store_checkpoint(DatabaseCatalog *catalog, unsigned int workerCount,
+						  const FollowCheckpoint *checkpoint, bool *stored)
+{
+	*stored = false;
+	if (catalog->db == NULL || !follow_checkpoint_valid(checkpoint, workerCount) ||
+		checkpoint->lowWaterMark == InvalidXLogRecPtr ||
+		!semaphore_lock(&(catalog->sema)))
+	{
+		return false;
+	}
+	if (!catalog_begin(catalog, true))
+	{
+		(void) semaphore_unlock(&(catalog->sema));
+		return false;
+	}
+
+	FollowCheckpoint previous = { 0 };
+	uint64_t endpos = InvalidXLogRecPtr;
+	bool ok = checkpoint_read(catalog, workerCount, &previous, &endpos);
+	bool same = previous.lowWaterMark == checkpoint->lowWaterMark;
+	for (unsigned int k = 0; ok && k < workerCount; k++)
+	{
+		if (previous.lowWaterMark == InvalidXLogRecPtr &&
+			checkpoint->required[k] != checkpoint->lowWaterMark)
+		{
+			log_error("The first parallel replay checkpoint requires a common origin");
+			ok = false;
+		}
+		else if (checkpoint->required[k] < previous.required[k] ||
+				 (same && checkpoint->required[k] != previous.required[k]))
+		{
+			log_error("Refusing to regress or replace the proof of replay LSN %X/%X",
+					  LSN_FORMAT_ARGS(previous.lowWaterMark));
+			ok = false;
+		}
+	}
+
+	bool hold = endpos != InvalidXLogRecPtr && endpos <= checkpoint->lowWaterMark;
+	if (ok && !same && !hold)
+	{
+		ok = checkpoint_write(catalog, workerCount, checkpoint);
+	}
+	ok = ok && catalog_commit(catalog);
+	if (!ok && !sqlite3_get_autocommit(catalog->db))
+	{
+		(void) catalog_rollback(catalog);
+	}
+	bool unlocked = semaphore_unlock(&(catalog->sema));
+	*stored = ok && (same || !hold);
+	return unlocked && ok;
 }
 
 

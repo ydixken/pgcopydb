@@ -620,11 +620,11 @@ dispatch_read_index(int fd, const char *path, uint64_t segment, uint64_t seq,
 
 
 static bool
-dispatch_recover_records(const DispatchRunOptions *options, uint64_t segment,
+dispatch_recover_records(const DispatchRunOptions *options, uint64_t watermark,
+						 uint64_t segment,
 						 DispatchLogReader *reader, int indexFd, const char *indexPath,
 						 DispatchRecovery *recovery, bool *torn)
 {
-	uint64_t watermark = shared_load(&options->shared->lowWaterMark);
 	*torn = false;
 	for (;;)
 	{
@@ -687,8 +687,54 @@ dispatch_recover_records(const DispatchRunOptions *options, uint64_t segment,
 
 
 static bool
-dispatch_recover_file(const DispatchRunOptions *options, uint64_t segment,
-					  bool lastFile, DispatchRecovery *recovery)
+dispatch_pruned_log(const DispatchRunOptions *options, uint64_t watermark,
+					uint64_t segment, DispatchLogReader *log)
+{
+	SpoolReader retained = { 0 };
+	bool opened = spool_reader_open_index(&retained, options->dirname, watermark);
+	uint64_t first = retained.segment;
+	bool covered = opened && !retained.missingPrefix && retained.indexFd >= 0 &&
+				   segment < first;
+	spool_reader_close(&retained);
+	if (!covered)
+	{
+		return false;
+	}
+
+	uint64_t previous = 0;
+	uint64_t previousLSN = 0;
+	for (;;)
+	{
+		SpoolAssignmentRecord record;
+		SpoolFrameStatus status;
+		uint64_t bytes;
+		size_t size;
+		if (!dispatch_read_record(log, &record, &status, &bytes, &size))
+		{
+			return false;
+		}
+		if (bytes == 0)
+		{
+			return true;
+		}
+		if (status != SPOOL_FRAME_OK || record.seq < segment || record.seq >= first ||
+			(previous > 0 && record.seq != previous + 1) ||
+			record.worker >= options->workerCount || record.endLSN <= previousLSN ||
+			record.endLSN > watermark)
+		{
+			return false;
+		}
+		previous = record.seq;
+		previousLSN = record.endLSN;
+		log->offset += size;
+	}
+}
+
+
+static bool
+dispatch_recover_file(const DispatchRunOptions *options, uint64_t watermark,
+					  uint64_t segment, bool lastFile, bool repair,
+					  DispatchRecovery *recovery)
 {
 	DispatchLogReader reader;
 	char indexPath[MAXPGPATH];
@@ -698,8 +744,19 @@ dispatch_recover_file(const DispatchRunOptions *options, uint64_t segment,
 		return false;
 	}
 
-	reader.fd = open(reader.filename, O_RDWR);
+	reader.fd = open(reader.filename, repair ? O_RDWR : O_RDONLY);
 	int indexFd = open(indexPath, O_RDONLY);
+	if (reader.fd >= 0 && indexFd < 0 && errno == ENOENT)
+	{
+		/* Index-first cleanup can leave a sidecar of an already proved prefix. */
+		bool pruned = dispatch_pruned_log(options, watermark, segment, &reader);
+		dispatch_log_close(&reader);
+		if (!pruned)
+		{
+			log_error("Missing required index \"%s\" for assignment log", indexPath);
+		}
+		return pruned;
+	}
 	if (reader.fd < 0 || indexFd < 0)
 	{
 		log_error("Failed to open assignment log \"%s\" or its index: %m",
@@ -713,19 +770,19 @@ dispatch_recover_file(const DispatchRunOptions *options, uint64_t segment,
 	}
 
 	bool torn;
-	bool ok = dispatch_recover_records(options, segment, &reader, indexFd, indexPath,
-									   recovery, &torn);
+	bool ok = dispatch_recover_records(options, watermark, segment, &reader,
+									   indexFd, indexPath, recovery, &torn);
 	if (ok && torn && !lastFile)
 	{
 		log_error("Incomplete assignment before a later file in \"%s\"", reader.filename);
 		ok = false;
 	}
-	if (ok && torn && ftruncate(reader.fd, (off_t) reader.offset) != 0)
+	if (ok && repair && torn && ftruncate(reader.fd, (off_t) reader.offset) != 0)
 	{
 		log_error("Failed to truncate assignment log \"%s\": %m", reader.filename);
 		ok = false;
 	}
-	if (ok)
+	if (ok && repair)
 	{
 		ok = dispatch_sync(options, reader.fd, reader.filename, false, reader.offset);
 	}
@@ -752,7 +809,8 @@ dispatch_file_order(const struct dirent **a, const struct dirent **b)
 
 
 static bool
-dispatch_recover(const DispatchRunOptions *options, DispatchRecovery *recovery)
+dispatch_recover(const DispatchRunOptions *options, uint64_t watermark,
+				 bool repair, DispatchRecovery *recovery)
 {
 	struct dirent **files;
 	int count = scandir(options->dirname, &files, dispatch_log_file, dispatch_file_order);
@@ -769,14 +827,31 @@ dispatch_recover(const DispatchRunOptions *options, DispatchRecovery *recovery)
 		uint64_t segment = strtoull(files[i]->d_name, NULL, 16);
 		if (ok)
 		{
-			ok = dispatch_recover_file(options, segment, i == count - 1, recovery);
+			ok = dispatch_recover_file(options, watermark, segment, i == count - 1,
+									   repair, recovery);
 		}
 		(free) (files[i]);
 	}
 	(free) (files);
 
 	/* A file created before the previous process died may still lack a durable name. */
-	return ok && (count == 0 || dispatch_sync_directory(options));
+	return ok && (!repair || count == 0 || dispatch_sync_directory(options));
+}
+
+
+/* At startup, only workers' settled origins can prove a recovered commit. */
+bool
+dispatch_checkpoint_bound(const char *dirname, uint64_t watermark,
+						  unsigned int workerCount, uint64_t *assignedSeq)
+{
+	DispatchRunOptions options = { .dirname = dirname, .workerCount = workerCount };
+	DispatchRecovery recovery = { .barrierWorker = workerCount };
+	if (!dispatch_recover(&options, watermark, false, &recovery))
+	{
+		return false;
+	}
+	*assignedSeq = recovery.lastSeq;
+	return true;
 }
 
 
@@ -1376,6 +1451,7 @@ dispatch_run(const DispatchRunOptions *options)
 		options->workerCount < 2 || options->workerCount > MAX_WAL_WORKERS ||
 		options->groupMaxTxns <= 0 || options->groupMaxRows <= 0 ||
 		options->barrierRows == 0 ||
+		(options->parent > 0 && getppid() != options->parent) ||
 		shared_load(&options->shared->assignedSeq) != 0)
 	{
 		log_error("Invalid dispatcher setup");
@@ -1384,7 +1460,7 @@ dispatch_run(const DispatchRunOptions *options)
 
 	DispatchState state = {
 		.options = options,
-		.parent = getppid(),
+		.parent = options->parent > 0 ? options->parent : getppid(),
 		.watermark = shared_load(&options->shared->lowWaterMark),
 		.log = { .fd = -1 },
 		.extractor = {
@@ -1399,7 +1475,7 @@ dispatch_run(const DispatchRunOptions *options)
 	/* W picks a segment, but validate its index order before dropping old records. */
 	state.reader.after = 0;
 	ok = ok && dispatch_start_facts(&state) &&
-		 dispatch_recover(options, &recovery) &&
+		 dispatch_recover(options, state.watermark, true, &recovery) &&
 		 dispatch_validate_start(&state, &recovery);
 	if (ok)
 	{

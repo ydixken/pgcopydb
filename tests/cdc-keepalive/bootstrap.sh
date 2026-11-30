@@ -130,7 +130,7 @@ done
 plugin=pgoutput
 new_workdir fresh-existing
 orphan_attempt
-catalog_write "insert into sentinel values (1, '0/10', '0/20', 1, '0/40', '0/30', '0/20')"
+catalog_write "insert into sentinel (id, startpos, endpos, apply, write_lsn, flush_lsn, replay_lsn) values (1, '0/10', '0/20', 1, '0/40', '0/30', '0/20')"
 before=$(sentinel_row)
 timeout 30s pgcopydb follow --dir "${workdir}" --filters "${TMPDIR}/filters.ini" \
     --resume --not-consistent

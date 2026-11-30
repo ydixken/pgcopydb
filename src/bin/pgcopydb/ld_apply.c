@@ -1589,6 +1589,7 @@ worker_loop(ApplyWorker *worker)
 	StreamApplyContext *context = worker->context;
 	FollowShared *shared = worker->specs->shared;
 	ApplyGroupLimits limits = apply_group_limits();
+	bool loadedTarget = false;
 
 	for (;;)
 	{
@@ -1599,6 +1600,15 @@ worker_loop(ApplyWorker *worker)
 		}
 		bool stopping = stream_apply_stopping() || shared_load(&shared->stop) != 0;
 		bool go = shared_load(&shared->go) != 0;
+		if (!stopping && go && !loadedTarget)
+		{
+			/* Apply can wait for post-data while the origin is already acquired. */
+			if (!stream_apply_load_target_relkinds(context))
+			{
+				return false;
+			}
+			loadedTarget = true;
+		}
 		if (!stopping && go && shared_load(&shared->holdGeneration) == 0 &&
 			!worker->hasRecord && !worker_next_record(worker))
 		{
@@ -1726,8 +1736,7 @@ stream_apply_worker(StreamSpecs *specs, unsigned int index,
 	bool cached = catalog_open_readonly(specs->sourceDB) && stream_transform_caches_init(
 		specs);
 	bool closed = catalog_close(specs->sourceDB);
-	bool ready = cached && closed && stream_apply_spool_connect(&context) &&
-				 stream_apply_load_target_relkinds(&context);
+	bool ready = cached && closed && stream_apply_spool_connect(&context);
 	if (ready && context.previousLSN == InvalidXLogRecPtr)
 	{
 		log_error("Replication origin \"%s\" has no initial position", origin);

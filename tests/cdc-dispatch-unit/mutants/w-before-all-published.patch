@@ -1,0 +1,13 @@
+# check: every origin must publish before W
+--- a/src/bin/pgcopydb/ld_checkpoint.c
++++ b/src/bin/pgcopydb/ld_checkpoint.c
+@@ -44,8 +44,7 @@
+ 		uint64_t published = progress[i].progress;
+ 		if (published == 0)
+ 		{
+-			log_error("Checkpoint worker %u has no published origin", i);
+-			return false;
++			continue;
+ 		}
+ 		if (bootstrap && published != start)
+ 		{
