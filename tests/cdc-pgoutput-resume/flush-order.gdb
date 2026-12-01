@@ -32,7 +32,8 @@ if $tracking->flushed_lsn != $flushed
     echo FAIL: flushed_lsn advanced before SQLite commit\n
     quit 1
 end
-if (int) sqlite3_get_autocommit(catalog->db) != 0
+# Inspect SQLite's autocommit flag without making a call in the stopped receiver.
+if catalog == 0 || catalog->db == 0 || ((struct sqlite3 *)catalog->db)->autoCommit != 0
     echo FAIL: no open SQLite transaction at flush\n
     quit 1
 end
