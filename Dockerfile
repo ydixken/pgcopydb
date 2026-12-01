@@ -13,18 +13,8 @@ RUN dpkg --add-architecture ${TARGETARCH:-arm64} && apt update \
 	ca-certificates \
 	gnupg
 
-# Retry one partial transfer before importing the completed key.
-RUN set -eu; \
-    key=$(mktemp); \
-    trap 'rm -f "$key"' 0; \
-    fetch_key() { curl -fsS -o "$key" https://www.postgresql.org/media/keys/ACCC4CF8.asc; }; \
-    fetch_key || { \
-        rc=$?; \
-        [ "$rc" -eq 18 ] || exit "$rc"; \
-        sleep 1; \
-        fetch_key; \
-    }; \
-    apt-key add - < "$key"
+COPY tests/install-pgdg-key.sh /tmp/install-pgdg-key.sh
+RUN sh /tmp/install-pgdg-key.sh && rm /tmp/install-pgdg-key.sh
 RUN echo "deb http://apt.postgresql.org/pub/repos/apt bookworm-pgdg main ${PGVERSION}" > /etc/apt/sources.list.d/pgdg.list
 
 FROM pgdg AS build
