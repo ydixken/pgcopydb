@@ -1,6 +1,5 @@
 # syntax=docker/dockerfile:latest
-# Define a base image with all our build dependencies.
-FROM --platform=${TARGETPLATFORM} debian:12-slim AS build
+FROM --platform=${TARGETPLATFORM} debian:12-slim AS pgdg
 
 # multi-arch
 ARG TARGETPLATFORM
@@ -14,8 +13,21 @@ RUN dpkg --add-architecture ${TARGETARCH:-arm64} && apt update \
 	ca-certificates \
 	gnupg
 
-RUN curl https://www.postgresql.org/media/keys/ACCC4CF8.asc | apt-key add -
+# Retry one partial transfer before importing the completed key.
+RUN set -eu; \
+    key=$(mktemp); \
+    trap 'rm -f "$key"' 0; \
+    fetch_key() { curl -fsS -o "$key" https://www.postgresql.org/media/keys/ACCC4CF8.asc; }; \
+    fetch_key || { \
+        rc=$?; \
+        [ "$rc" -eq 18 ] || exit "$rc"; \
+        sleep 1; \
+        fetch_key; \
+    }; \
+    apt-key add - < "$key"
 RUN echo "deb http://apt.postgresql.org/pub/repos/apt bookworm-pgdg main ${PGVERSION}" > /etc/apt/sources.list.d/pgdg.list
+
+FROM pgdg AS build
 
 RUN dpkg --add-architecture ${TARGETARCH:-arm64} && apt update \
   && apt install -qqy --no-install-recommends \
@@ -86,25 +98,10 @@ RUN make -s clean && make -s -j$(nproc) install
 COPY tests tests
 
 # Now the "run" image, as small as possible
-FROM --platform=${TARGETPLATFORM} debian:12-slim AS run
-
-# multi-arch
-ARG TARGETPLATFORM
-ARG TARGETOS
-ARG TARGETARCH
-ARG PGVERSION=16
+FROM pgdg AS run
 
 # used to configure Github Packages
 LABEL org.opencontainers.image.source=https://github.com/dimitri/pgcopydb
-
-RUN dpkg --add-architecture ${TARGETARCH:-arm64} && apt update \
-  && apt install -qqy --no-install-recommends \
-	curl \
-	ca-certificates \
-	gnupg
-
-RUN curl https://www.postgresql.org/media/keys/ACCC4CF8.asc | apt-key add -
-RUN echo "deb http://apt.postgresql.org/pub/repos/apt bookworm-pgdg main ${PGVERSION}" > /etc/apt/sources.list.d/pgdg.list
 
 RUN dpkg --add-architecture ${TARGETARCH:-arm64} && apt update \
   && apt install -qqy --no-install-suggests --no-install-recommends \
