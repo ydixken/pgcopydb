@@ -239,7 +239,10 @@ The report groups full-size runs, smaller samples, receive-boundary tests, trigg
 
 > [!important]
 > `run-rel.sh` and `matrix-rel.sh` stop with a usage error when `BENCH_LOCK` is unset, before they touch podman: a default lock would let two users of the podman machine run at once.
-> `run-rel.sh` refuses to start while any `bench-rel-*` object exists or the podman machine has less than `NEED_GIB` free (12 for A, 16 for B), and the sampler removes the pod below `MIN_FREE_GIB` (6).
+> `run-rel.sh` refuses to start while any `bench-rel-*` object exists or the podman machine has less than `NEED_GIB` free (12 for A, 16 for B).
+> Below `MIN_FREE_GIB` (6 by default), the sampler records the disk abort and signals its runner.
+> The runner interrupts active workload, receive, apply and comparison commands and cleans up its own resources.
+> If a short metadata read is in progress, Bash can finish the read before handling the signal.
 > It frees no space itself.
 
 ## Rules for local runs

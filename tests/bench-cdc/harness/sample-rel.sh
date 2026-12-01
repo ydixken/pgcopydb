@@ -124,11 +124,15 @@ while true; do
     echo "sample-rel.sh: disk check failed at $(date +%s)" >&2
     free=''
   fi
-  [[ -n $free ]] && echo "$(date +%s),$phase,vm,free_bytes,-,$free" >>"$dir/samples.csv"
+  if [[ -n $free ]]; then
+    echo "$(date +%s),$phase,vm,free_bytes,-,$free" >>"$dir/samples.csv" || true
+  fi
   if [[ -n $free ]] && ((free < min_free)); then
-    echo "sample-rel.sh: $((free >> 20)) MiB free, below ${MIN_FREE_GIB:-6} GiB: removing the pod" >&2
-    echo "disk_abort=$free" >>"$dir/run.env"
-    podman pod rm -f -t 0 bench-rel-pod >/dev/null 2>&1 || true
+    echo "sample-rel.sh: $((free >> 20)) MiB free, below ${MIN_FREE_GIB:-6} GiB: stopping the run" >&2 || true
+    echo "disk_abort=$free" >>"$dir/run.env" || true
+    if [[ ${BENCH_RUN_PID:-} == "$PPID" ]]; then
+      kill -TERM "$PPID"
+    fi
     exit 1
   fi
   next=$((next + interval))

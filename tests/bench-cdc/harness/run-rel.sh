@@ -174,14 +174,16 @@ owner_label="pgcopydb.bench.owner=$me"
 owner_format='{{ index .Labels "pgcopydb.bench.owner" }}'
 network='' network_id='' src_volume='' dst_volume='' work_volume=''
 pod_id='' src_id='' dst_id='' runner_id='' load_id=''
-locked=0 sampler='' load_pid=''
+locked=0 sampler='' load_pid='' active_command=''
 finish() {
-  local rc=$?
+  local rc=$? child
   [[ -n $sampler ]] && { kill "$sampler"; wait "$sampler"; } 2>/dev/null || true
-  if [[ -n $load_pid ]] && jobs -pr | grep -Fxq "$load_pid"; then
-    kill "$load_pid" 2>/dev/null || true
-    wait "$load_pid" 2>/dev/null || true
-  fi
+  for child in "$active_command" "$load_pid"; do
+    if [[ -n $child ]] && jobs -pr | grep -Fxq "$child"; then
+      kill "$child" 2>/dev/null || true
+      wait "$child" 2>/dev/null || true
+    fi
+  done
   if ((locked)); then
     if [[ $(cat "$lock/owner" 2>/dev/null) != "$me" ]]; then
       log "lock owner changed, skipped object cleanup"
@@ -340,9 +342,22 @@ got=$(podman exec bench-rel-runner pgcopydb --version 2>/dev/null | sed -n 's/^p
 env_ pgcopydb "$got"
 [[ $got == "$want" ]] || { log "image $image runs pgcopydb $got, expected $want"; exit 1; }
 
-rx() { podman exec -e "N=$n" -e "WW=$ww" -e "HT=$ht" -e "RL=$rl" bench-rel-runner "$@"; }
-srcq() { podman exec bench-rel-src psql -U postgres -d bench -XAtq -c "$1"; }
-dstq() { podman exec bench-rel-dst psql -U postgres -d bench -XAtq -c "$1"; }
+run_interruptibly() {
+  if [[ -z $sampler ]]; then
+    "$@"
+    return
+  fi
+  # Bash handles the sampler's TERM while waiting on a background client.
+  local rc=0
+  "$@" &
+  active_command=$!
+  wait "$active_command" || rc=$?
+  active_command=''
+  return "$rc"
+}
+rx() { run_interruptibly podman exec -e "N=$n" -e "WW=$ww" -e "HT=$ht" -e "RL=$rl" bench-rel-runner "$@"; }
+srcq() { run_interruptibly podman exec bench-rel-src psql -U postgres -d bench -XAtq -c "$1"; }
+dstq() { run_interruptibly podman exec bench-rel-dst psql -U postgres -d bench -XAtq -c "$1"; }
 check_receive_boundary() {
   local stage=$1 state feedback origins assignments target_row
   state=$(rx pgcopydb stream sentinel get --dir "$W/rel" --json) || return
@@ -413,9 +428,9 @@ env_ start_lsn "$start_lsn"
 env_ start_lsn_max "$(srcq "select max(confirmed_flush_lsn) from pg_replication_slots where $ours")"
 
 echo idle >"$rd/phase"
-"$here/sample-rel.sh" "$rd" 2>>"$rd/sample.err" &
+BENCH_RUN_PID=$$ "$here/sample-rel.sh" "$rd" 2>>"$rd/sample.err" &
 sampler=$!
-mark() { "$here/sample-rel.sh" --once "$rd" "$1" || log "mark $1 failed"; }
+mark() { run_interruptibly "$here/sample-rel.sh" --once "$rd" "$1" || log "mark $1 failed"; }
 # pg_stat counters reach the view after the backend flushes them: wait until
 # two reads a second apart agree
 settle() {
@@ -441,7 +456,8 @@ run_live() {
   load_pid=$!
   printf '%s\n' 'epoch_s,source_flush_lsn,replay_lsn,apply_lag_bytes' >"$rd/live-lag.csv"
   while kill -0 "$load_pid" 2>/dev/null; do
-    replay=$(rx pgcopydb stream sentinel get --dir "$W/rel" --replay-lsn 2>>"$rd/live-lag.log") || return 1
+    rx pgcopydb stream sentinel get --dir "$W/rel" --replay-lsn >"$rd/live-replay-lsn" 2>>"$rd/live-lag.log" || return 1
+    IFS= read -r replay <"$rd/live-replay-lsn" || return 1
     [[ $replay =~ ^[0-9A-F]+/[0-9A-F]+$ ]] || { log "unreadable replay LSN for live lag"; return 1; }
     flush_sql="with flush(pos) as materialized (select pg_current_wal_flush_lsn())
                select extract(epoch from clock_timestamp()) || ',' || pos || ',$replay,' ||
@@ -475,7 +491,7 @@ echo backlog >"$rd/phase"
 mark backlog_start
 log "backlog: $txns transactions, no consumer attached"
 # shellcheck disable=SC2086 # pgbench_args is a word list
-podman exec -w $W/gen bench-rel-load sh -c \
+run_interruptibly podman exec -w $W/gen bench-rel-load sh -c \
   "pgbench -n -c $clients -j 4 --random-seed=$seed -t $((txns / clients)) $pgbench_args \"\$PGCOPYDB_SOURCE_PGURI\"" \
   >"$rd/pgbench.log" 2>&1
 if ((receive_boundary)); then
@@ -531,9 +547,9 @@ else
   echo apply >"$rd/phase"
   mark apply_start
   log "apply phase: sentinel set apply"
-  # set -e ignores a failure inside an argument's command substitution
-  on=$(rx $W/gen/inner-rel.sh apply-on) || { log "sentinel set apply failed"; exit 1; }
-  env_ apply_on_t "$(head -1 <<<"$on")"
+  rx $W/gen/inner-rel.sh apply-on >"$rd/apply-on.log" || { log "sentinel set apply failed"; exit 1; }
+  IFS= read -r on <"$rd/apply-on.log"
+  env_ apply_on_t "$on"
   rx $W/gen/inner-rel.sh wait-exit "$timeout_s" >>"$rd/run.env" || { log "apply phase failed"; exit 1; }
   settle dstq
   mark apply_end
