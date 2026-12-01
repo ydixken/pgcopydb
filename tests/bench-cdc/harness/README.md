@@ -28,6 +28,7 @@ tests/bench-cdc/
 │   ├── order-P1-B.txt # workload B, 5 blocks of the 5 Phase 1 gate variants
 │   ├── order-P2-*.txt # per-workload Phase 2 schedule at 2 and 8 target CPUs
 │   ├── overlap-rel.py # exact overlap from monotonic process timings
+│   ├── phase2.jq      # overlap checks for new and cached results
 │   ├── schema-b.sql   # workload B: 8 tables of 1.6 kB rows
 │   ├── schema-u.sql   # adds a second unique key to workload A
 │   ├── schema-t.sql   # adds a table with an ALWAYS trigger to workload A
@@ -149,7 +150,7 @@ Run with `TRACE_OVERLAP=1` to measure post-startup worker idleness that coincide
 The parser requires Python 3 and complete timestamp files from every worker and the dispatcher.
 It reports idle worker-seconds by wait reason and the fraction of those worker-seconds that overlapped an oversized transaction between send and target commit.
 The fraction is null when there was no overlapping idle time.
-The report groups instrumented runs separately from ordinary timings.
+The report groups standalone instrumented runs separately from ordinary timings.
 
 For live lag, first measure one-worker apply TPS in an ordinary workload A run with the same candidate and target CPU quota.
 Set `LIVE_REFERENCE_TPS` to that rate, rounded to an integer.
@@ -219,15 +220,21 @@ REF_VARIANT=RL ./report-rel.sh "$OUT"
 
 Pass `order-P2-<WORKLOAD>.txt` to use the Phase 2 schedule.
 It runs the one- and eight-worker variants five times per CPU count and the two-, four-, and sixteen-worker variants three times each.
+The three-column order selects the `phase2` measurement profile at full workload size and canonical CPU quotas.
+It requires a complete overlap trace from each parallel run.
+PERF-1 has no dispatcher, so its overlap status is `not_applicable`.
+The report compares those runs within the same profile and keeps standalone traced diagnostics separate.
 Use `REF_VARIANT=PERF-1` to compare with one worker.
+Measure the overhead and trace size of this profile with paired full-size runs before scheduling the gate matrix.
+On macOS this profile requires a working Podman machine inspection so it can check contention outside the VM.
 
 Run the matrix again to resume it: valid runs are skipped and the others start over, the old directory kept as `<label>.prev-<epoch>`.
-A Phase 2 result must match the pinned candidate image ID and its version, the selected target CPU count, workload, and variant before the matrix skips it.
+A Phase 2 result must match the pinned candidate image ID and its version, the profile, CPU quotas, workload, worker count, and expected overlap status before the matrix skips it.
 Use a new results directory for comparisons that use legacy order files and different image builds.
 The matrix refuses workload, quota and diagnostic overrides, including `PRE_COMPARE_SQL`, `RECEIVE_BOUNDARY`, `T_DROP_TRIGGER` and `TRACE_OVERLAP`.
 A run is full size only when all of those settings have their defaults; `run.env` records each of them, and a `run.env` without them reads as not full size.
 `IMAGE_BASE`, `WANT_BASE`, `IMAGE_CAND`, `WANT_CAND`, `IMAGE_V27` and `WANT_V27` are inputs of the variants that need them, not overrides, so they do not change the full size.
-The report groups full-size runs, smaller samples, receive-boundary tests, trigger controls and instrumented runs separately.
+The report groups full-size runs, smaller samples, receive-boundary tests, trigger controls and standalone instrumented runs separately.
 `matrix-rel.sh` exits 1 when any run failed or ended not valid.
 
 > [!important]

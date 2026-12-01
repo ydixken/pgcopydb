@@ -23,7 +23,8 @@ jq -rn --arg noresult "$noresult" --arg ref "${REF_VARIANT:-V26-1}" '
   # time-like metrics: lower is better; rates: higher is better
   def rate: test("_(mbps|txn_s|rows_s)$");
   def profile: [.workload, .txns, .full_size, .dst_cpus, .image_cand_id,
-                (.receive_boundary // 0), (.t_drop_trigger // 0), (.trace_overlap // 0)];
+                (.receive_boundary // 0), (.t_drop_trigger // 0),
+                (.bench_profile // (.trace_overlap // 0))];
   [inputs | . + { dir: (input_filename | split("/") | .[-2]), superseded: (input_filename | test("\\.prev-[0-9]+/result\\.json$")) }] as $all
   # the reference first, then every other variant the results hold
   | ($all | map(.variant) | unique) as $found
@@ -35,7 +36,8 @@ jq -rn --arg noresult "$noresult" --arg ref "${REF_VARIANT:-V26-1}" '
       | "== workload \($g.workload), txns \($g.txns), target CPUs \($g.dst_cpus // "-"), candidate \($g.image_cand_id // "-"), \(if $g.full_size == 1 then "full size" else "NOT full size (a setting differs from the defaults)" end), WAL \($w.med | f) MB [\($w.min | f)..\($w.max | f)]\($w | spread), valid runs \(length)",
         (if $g.receive_boundary == 1 then "   receive-boundary check" else empty end),
         (if $g.t_drop_trigger == 1 then "   workload T with trigger dropped" else empty end),
-        (if $g.trace_overlap == 1 then "   instrumented overlap trace" else empty end),
+        (if $g.bench_profile == "phase2" then "   phase 2 profile (parallel overlap traced, PERF-1 overlap N/A)"
+         elif $g.trace_overlap == 1 then "   instrumented overlap trace" else empty end),
         "   attempts: " + ([$vs[] as $v | ($all | map(select(profile == ($g | profile) and .variant == $v)) | length) as $a
           | select($a > 0) | "\($v) \($a)"] | join(", ")),
         (["receive", "apply"][] as $p

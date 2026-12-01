@@ -141,11 +141,11 @@ if [[ -f $rd/live-lag.csv ]]; then
        apply_lag_bytes: (.[3] | tonumber? // null)}]' <"$rd/live-lag.csv")
 fi
 
-{ cat "$rd/run.env"; echo "$derived"; } | jq -Rn --argjson stats "$stats" --argjson overlap "$overlap" --argjson lag "$live_lag" '
+{ cat "$rd/run.env"; echo "$derived"; } | jq -Rn -L "$(dirname "$0")" --argjson stats "$stats" --argjson overlap "$overlap" --argjson lag "$live_lag" '
+  include "phase2";
   def hex: ascii_downcase | explode | reduce .[] as $c (0; . * 16 + (if $c >= 97 then $c - 87 else $c - 48 end));
   def lsn: split("/") | (.[0] | hex) * 4294967296 + (.[1] | hex);
   def lsns: if type == "string" and . != "" then split(",") | map(lsn) else [] end;
-  def has_counts($names): . as $row | all($names[]; ($row[.] | type) == "number" and $row[.] >= 0);
   [inputs | select(test("^[a-z_0-9]+=")) | capture("^(?<k>[a-z_0-9]+)=(?<v>.*)$")]
   | map({(.k): (if .v == "" then null else (.v | tonumber? // .) end)}) | add
   | . as $r
@@ -153,8 +153,15 @@ fi
   | ($r.variant == "RL") as $rl
   | (($r.live_rate // 0) > 0) as $live
   | ($r.follow_mode == "performance" and $r.n > 1) as $parallel
+  | ($r.bench_profile == "phase2") as $phase2
+  | ($overlap | overlap_is_complete) as $complete_overlap
   | (if $parallel then 1 else $r.n end) as $receivers
   | [ (if $r.rc != 0 then "exit status \($r.rc)" else empty end),
+      (if $phase2 and ($r.variant != "PERF-\($r.n)" or $r.follow_mode != "performance" or
+           $r.full_size != 1 or $r.src_cpus != 4 or $r.pod_cpus != 8 or
+           ($r.dst_cpus != 2 and $r.dst_cpus != 8) or
+           $r.trace_overlap != (if $parallel then 1 else 0 end))
+       then "inconsistent phase 2 measurement profile" else empty end),
       (if ($live | not) and $r.receive_marks_ok != 1 then "receive CPU marks missing" else empty end),
       (if $r.sampler == "dead" then "sampler died" else empty end),
       (if $r.disk_abort != null then "disk abort" else empty end),
@@ -194,14 +201,10 @@ fi
          (if $r.receive_boundary == 1 and
              [$r.boundary_before, $r.boundary_after, $r.boundary_commit, $r.boundary_applied] != [1,1,1,1]
           then "incomplete receive-only boundary proof" else empty end),
-         (if $parallel and $r.expect_phase2_stats == 1 and
-              ((($stats.dispatcher | has_counts(["empty_index_s", "budget_s", "barrier_s", "cut_s",
-                   "assignment_syncs", "assignment_sync_s", "directory_syncs", "directory_sync_s", "map_peak"])) | not) or
-               ($stats.dispatcher.rss_kib // 0) <= 0 or ($stats.workers | map(.worker)) != [range($r.n)] or
-               any($stats.workers[]; has_counts(["target_commits", "idle_s", "wait_s", "forced_commits"]) | not) or
-               any($stats.table_writers[]; .relation == null or (.transactions // 0) <= 0))
+         (if $parallel and ($r.expect_phase2_stats == 1 or $phase2) and
+              ($stats | phase2_stats_are_complete($r.n) | not)
           then "missing dispatcher, worker or relation statistics" else empty end),
-         (if $r.trace_overlap == 1 and $overlap == null then "requested overlap trace incomplete" else empty end),
+         (if $r.trace_overlap == 1 and ($complete_overlap | not) then "requested overlap trace incomplete" else empty end),
          (if $r.workload == "T" then
            (if ($r.t_source_rows // 0) <= 0 or $r.t_target_rows != $r.t_source_rows
             then "workload T did not insert matching nonzero barrier-table rows" else empty end),
@@ -244,6 +247,9 @@ fi
           # a run.env from before these keys were recorded cannot show its settings were the defaults
           full_size: (if .full_size == 1 and ([.src_cpus, .dst_cpus, .pod_cpus, .image_v26, .image_v27, .stage0, .big_in] | all(. != null))
             then 1 else 0 end) }
+  | . + (if $phase2 then {overlap_status:
+        (if $r.n == 1 and $r.trace_overlap == 0 then "not_applicable"
+         elif $parallel and $complete_overlap then "complete" else "missing" end)} else {} end)
   | . + { contended: ((.contended_by | length) > 0) }
   | . + { valid: (($dq | length) == 0 and (.contended | not) and
                   ($live or (.receive_s > 0 and ($rl or .apply_s > 0)))) }'

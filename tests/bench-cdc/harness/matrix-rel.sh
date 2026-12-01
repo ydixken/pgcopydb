@@ -25,17 +25,28 @@ order_columns=$(awk '
   END { if (!columns) exit 2; print columns }
   ' "$order") || { echo "matrix-rel.sh: invalid or duplicate order entries in $order" >&2; exit 2; }
 candidate_id=''
+profile_args=()
 if [[ $order_columns == 3 ]]; then
   : "${IMAGE_CAND:?set IMAGE_CAND}" "${WANT_CAND:?set WANT_CAND}"
   candidate_id=$(podman image inspect -f '{{.Id}}' "$IMAGE_CAND")
   [[ -n $candidate_id ]] || { echo "matrix-rel.sh: candidate image identity missing" >&2; exit 2; }
+  profile_args=(phase2)
 fi
 
 matches_cell() {
-  jq -e --arg v "$variant" --arg w "$workload" --argjson cpu "$cpu" \
+  jq -e -L "$here" --arg v "$variant" --arg w "$workload" --argjson cpu "$cpu" --arg host "$OSTYPE" \
     --arg image "$candidate_id" --arg version "${WANT_CAND:-}" '
+    include "phase2";
     .valid == true and .variant == $v and .workload == $w and .full_size == 1 and .dst_cpus == $cpu
-    and ($image == "" or (.image_id == $image and .pgcopydb == $version and .follow_mode == "performance"))
+    and (if $image == "" then .bench_profile == null
+      else .image_id == $image and .image_cand_id == $image and .pgcopydb == $version and .follow_mode == "performance"
+        and .bench_profile == "phase2" and .n == ($v | ltrimstr("PERF-") | tonumber)
+        and .src_cpus == 4 and .pod_cpus == 8
+        and (.host_cpu_limit == 400 or ((($host | startswith("darwin")) | not) and .host_cpu_limit == "off"))
+        and (if $v == "PERF-1" then .trace_overlap == 0 and .overlap_status == "not_applicable" and .phase2_stats == null
+             else .n as $n | .trace_overlap == 1 and .overlap_status == "complete"
+               and (.phase2_stats | phase2_stats_are_complete($n) and (.overlap | overlap_is_complete)) end)
+      end)
     ' "$rd/result.json" >/dev/null 2>&1
 }
 mkdir -p "$out"
@@ -51,7 +62,7 @@ while read -r label variant cpu; do
   [[ -e $rd ]] && mv "$rd" "$rd.prev-$(date +%s)"
   echo "matrix-rel.sh: $label $variant $workload, $cpu target CPUs"
   if ! LABEL=$label DST_CPUS=$cpu IMAGE_CAND=${candidate_id:-${IMAGE_CAND:-}} \
-       "$here/run-rel.sh" "$out" "$variant" "$workload" </dev/null; then
+       "$here/run-rel.sh" "$out" "$variant" "$workload" ${profile_args[@]+"${profile_args[@]}"} </dev/null; then
     echo "matrix-rel.sh: $label failed" >&2; failed=$((failed + 1))
   elif ! matches_cell; then
     echo "matrix-rel.sh: $label exited 0 but did not produce a valid result for this cell" >&2; failed=$((failed + 1))

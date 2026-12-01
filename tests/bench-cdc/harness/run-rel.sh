@@ -2,7 +2,7 @@
 # One run of one variant on one workload, on fresh bench-rel-* containers under
 # the shared podman lock: base clone, init, backlog, then the receive phase with
 # apply off and the apply phase. Results go to OUTDIR/<label>/ (result.json).
-# Usage: run-rel.sh OUTDIR VARIANT WORKLOAD
+# Usage: run-rel.sh OUTDIR VARIANT WORKLOAD [phase2]
 # (environment: BENCH_LOCK, IMAGE_BASE, WANT_BASE, IMAGE_CAND, WANT_CAND for the
 # local-build variants, IMAGE_V27 and WANT_V27 for the V27 variants)
 set -euo pipefail
@@ -10,6 +10,7 @@ set -euo pipefail
 out=${1:?usage: run-rel.sh OUTDIR VARIANT WORKLOAD}
 variant=${2:?variant}
 workload=${3:?workload}
+bench_profile=${4:-}
 here=$(cd "$(dirname "$0")" && pwd)
 s0=${STAGE0:-$here/../workload-a}
 # no default: a default lock would let two users of the podman machine run at once
@@ -24,7 +25,13 @@ timeout_s=${PHASE_TIMEOUT:-3600}
 # the host has 18 cores and the VM 14: past 4 cores of other host work the
 # VM's vCPUs wait for a core
 host_cpu_limit=${HOST_CPU_LIMIT:-400}
-podman machine inspect >/dev/null 2>&1 || host_cpu_limit=off
+if ! podman machine inspect >/dev/null 2>&1; then
+  if [[ $bench_profile == phase2 && $OSTYPE == darwin* ]]; then
+    echo "run-rel.sh: phase2 requires Podman machine inspection for host contention checks" >&2
+    exit 2
+  fi
+  host_cpu_limit=off
+fi
 export SRC_CPUS=${SRC_CPUS:-4} DST_CPUS=${DST_CPUS:-2} POD_CPUS=${POD_CPUS:-8}
 big_in=${BIG_IN:-$d_big_in}
 t_drop_trigger=${T_DROP_TRIGGER:-0}
@@ -38,6 +45,14 @@ receive_boundary=${RECEIVE_BOUNDARY:-0}
 trace_overlap=${TRACE_OVERLAP:-0}
 [[ $trace_overlap == 0 || $trace_overlap == 1 ]] ||
   { echo "run-rel.sh: TRACE_OVERLAP must be 0 or 1" >&2; exit 2; }
+case $bench_profile in
+  '') ;;
+  phase2)
+    [[ $variant =~ ^PERF-(1|2|4|8|16)$ && -z ${TRACE_OVERLAP+x} && ${HOST_CPU_LIMIT:-400} == 400 ]] ||
+      { echo "run-rel.sh: phase2 requires a PERF variant and uses the default trace and host contention checks" >&2; exit 2; }
+    [[ $variant == PERF-1 ]] || trace_overlap=1 ;;
+  *) echo "run-rel.sh: unknown benchmark profile $bench_profile" >&2; exit 2 ;;
+esac
 live_rate=${LIVE_RATE:-0}
 live_seconds=${LIVE_SECONDS:-30}
 live_reference=${LIVE_REFERENCE_TPS:-0}
@@ -47,10 +62,15 @@ live_reference=${LIVE_REFERENCE_TPS:-0}
 full_size=1
 # IMAGE_V27 is an input of the V27 variants, not an override, so it is left out here
 [[ -z ${TXNS:-}${SEED:-}${CLIENTS:-}${PRE_COMPARE_SQL:-} && "$SRC_CPUS $POD_CPUS $big_in" == "4 8 $d_big_in" &&
-  $receive_boundary == 0 && $t_drop_trigger == 0 && $trace_overlap == 0 && $live_rate == 0 &&
+  $receive_boundary == 0 && $t_drop_trigger == 0 && $live_rate == 0 &&
+  ( $trace_overlap == 0 || $bench_profile == phase2 ) &&
   ( $DST_CPUS == 2 || $DST_CPUS == 8 ) &&
   $image_v26 == "$d_v26" && $pg_image == "$d_pg" &&
   $(cd "$s0" 2>/dev/null && pwd -P) == "$(cd "$d_s0" 2>/dev/null && pwd -P)" ]] || full_size=0
+if [[ $bench_profile == phase2 && $full_size == 0 ]]; then
+  echo "run-rel.sh: phase2 requires the full-size workload and canonical quotas" >&2
+  exit 2
+fi
 
 case $workload in
   # need_gib: the free space a full-size run needs, measured on the smoke runs
@@ -220,6 +240,7 @@ locked=1
   echo "follow_mode=$mode"; echo "pre_compare_sql=$([[ -n ${PRE_COMPARE_SQL:-} ]] && echo 1 || echo 0)"
   echo "receive_boundary=$receive_boundary"
   echo "trace_overlap=$trace_overlap"
+  [[ -z $bench_profile ]] || echo "bench_profile=$bench_profile"
   echo "live_rate=$live_rate"
   echo "live_seconds=$live_seconds"
   echo "live_reference_tps=$live_reference"

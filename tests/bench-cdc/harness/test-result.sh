@@ -115,6 +115,44 @@ printf '%s\n' 't_drop_trigger=1' 't_source_trigger=' 't_target_trigger=' >>"$tmp
 sed 's/barrier_s=0.020000/barrier_s=0.000000/' "$tmp/logs/follow.log" >"$tmp/follow.tmp"
 mv "$tmp/follow.tmp" "$tmp/logs/follow.log"
 "$here/result-rel.sh" "$tmp" | jq -e '.valid and .phase2_stats.dispatcher.barrier_s == 0' >/dev/null
+printf '%s\n' 'workload=A' 'variant=PERF-2' 'bench_profile=phase2' 'trace_overlap=1' \
+  'full_size=1' 'src_cpus=4' 'dst_cpus=8' 'pod_cpus=8' 'image_v26=base' 'image_v27=legacy' \
+  'stage0=fixture' 'big_in=100000' >>"$tmp/run.env"
+sed '/^n=8$/d' "$tmp/run.env" >"$tmp/parallel.env"
+mv "$tmp/parallel.env" "$tmp/run.env"
+trace_refused() {
+  "$here/result-rel.sh" "$tmp" | jq -e '.valid == false and .overlap_status == "missing"
+    and (.disqualified | any(contains("overlap trace incomplete")))' >/dev/null
+}
+trace_refused
+mkdir "$tmp/logs/timing"
+for role in dispatcher-56 worker-0-54 worker-1-55; do
+  case $role in
+    dispatcher-*) printf 'g19-v1\tdispatcher\t0\t56\n' ;;
+    worker-0-*) printf 'g19-v1\tworker\t0\t54\n' ;;
+    worker-1-*) printf 'g19-v1\tworker\t1\t55\n' ;;
+  esac >"$tmp/logs/timing/$role.tsv"
+done
+# An exhausted producer leaves an otherwise usable prefix without a footer.
+printf 'idle\t0\t1000000\n' >>"$tmp/logs/timing/worker-0-54.tsv"
+trace_refused
+for file in "$tmp"/logs/timing/*.tsv; do printf 'done\n' >>"$file"; done
+"$here/result-rel.sh" "$tmp" | jq -e '.valid and .full_size == 1 and .overlap_status == "complete"
+  and .phase2_stats.overlap.oversized_idle_share == null' >/dev/null
+printf 'g19-v1\tdispatcher\t0\t56\nwait\tempty_index\t0\t1000000\ndone\n' >"$tmp/logs/timing/dispatcher-56.tsv"
+printf 'g19-v1\tworker\t1\t55\nlarge\t0\t500000\ndone\n' >"$tmp/logs/timing/worker-1-55.tsv"
+"$here/result-rel.sh" "$tmp" | jq -e '.valid and .phase2_stats.overlap.oversized_idle_share == 0.5' >/dev/null
+printf '%s\n' 'trace_overlap=0' >>"$tmp/run.env"
+"$here/result-rel.sh" "$tmp" | jq -e '.valid == false and (.disqualified | any(contains("measurement profile")))' >/dev/null
+sed '$d' "$tmp/run.env" >"$tmp/parallel.env"
+mv "$tmp/parallel.env" "$tmp/run.env"
+printf '%s\n' 'contended=1' 'others=another_job' >>"$tmp/run.env"
+"$here/result-rel.sh" "$tmp" | jq -e '.valid == false and .contended and .overlap_status == "complete"' >/dev/null
+echo 'contended=0' >>"$tmp/run.env"
+printf '%s\n' 'variant=PERF-1' 'n=1' 'init_origins=1' 'trace_overlap=0' 'recv_flush_lsns=0/1000' >>"$tmp/run.env"
+"$here/result-rel.sh" "$tmp" | jq -e '.valid and .full_size == 1 and .overlap_status == "not_applicable"
+  and .phase2_stats == null' >/dev/null
+printf '%s\n' 'bench_profile=' 'variant=PERF-8' >>"$tmp/run.env"
 printf '%s\n' 'workload=A' 'n=8' 'init_origins=8' 'live_rate=120' 'live_tps=115' 'live_reference_tps=100' \
   'live_seconds=15' >>"$tmp/run.env"
 printf '%s\n' '0,live_start,run,cpu_usec,-,1000000' '0,live_end,run,cpu_usec,-,2000000' >>"$tmp/marks.csv"

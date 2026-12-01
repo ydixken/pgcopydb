@@ -10,6 +10,7 @@ export BENCH_LOCK="$tmp/lock" IMAGE_BASE=base WANT_BASE=base IMAGE_CAND=cand WAN
 cat >"$tmp/podman" <<'MOCK'
 #!/usr/bin/env bash
 case "$*" in
+  'machine inspect') [[ ${MOCK_MACHINE_UNAVAILABLE:-0} == 0 ]] ;;
   'machine ssh '*) echo 107374182400 ;;
   'machine list '*) echo '[]' ;;
   'network create '*) exit 1 ;;
@@ -25,6 +26,35 @@ for workload in H U T; do
   grep -Fxq 'full_size=1' "$tmp/out/$workload/run.env"
   test ! -e "$BENCH_LOCK"
 done
+for variant in PERF-1 PERF-8; do
+  if LABEL=gate-$variant DST_CPUS=8 "$here/run-rel.sh" "$tmp/out" "$variant" A phase2 >"$tmp/$variant.log" 2>&1; then
+    echo "$variant was expected to stop before creating a network" >&2
+    exit 1
+  fi
+  grep -Fxq 'full_size=1' "$tmp/out/gate-$variant/run.env"
+  grep -Fxq 'bench_profile=phase2' "$tmp/out/gate-$variant/run.env"
+done
+grep -Fxq 'trace_overlap=0' "$tmp/out/gate-PERF-1/run.env"
+grep -Fxq 'trace_overlap=1' "$tmp/out/gate-PERF-8/run.env"
+if LABEL=wrong-quota DST_CPUS=4 "$here/run-rel.sh" "$tmp/out" PERF-8 A phase2 >"$tmp/wrong-quota.log" 2>&1; then
+  echo 'phase 2 accepted a noncanonical target quota' >&2
+  exit 1
+fi
+test ! -e "$tmp/out/wrong-quota/run.env"
+if [[ $OSTYPE == darwin* ]]; then
+  if LABEL=unknown-machine MOCK_MACHINE_UNAVAILABLE=1 "$here/run-rel.sh" "$tmp/out" PERF-8 A phase2 \
+      >"$tmp/unknown-machine.log" 2>&1; then
+    echo 'phase 2 accepted unavailable host contention checks' >&2
+    exit 1
+  fi
+  grep -Fq 'requires Podman machine inspection' "$tmp/unknown-machine.log"
+  test ! -e "$tmp/out/unknown-machine/run.env"
+fi
+if LABEL=trace-diagnostic TRACE_OVERLAP=1 "$here/run-rel.sh" "$tmp/out" PERF-8 A >"$tmp/trace-diagnostic.log" 2>&1; then
+  echo 'the diagnostic was expected to stop before creating a network' >&2
+  exit 1
+fi
+grep -Fxq 'full_size=0' "$tmp/out/trace-diagnostic/run.env"
 grep -Fxq 'txns=300000' "$tmp/out/H/run.env"
 grep -Fxq 'seed=4244' "$tmp/out/H/run.env"
 grep -Fxq -- '-b tpcb-like' "$tmp/out/H/gen/pgbench.args"
