@@ -55,6 +55,116 @@ parallel_slot() {
             from pg_replication_slots where slot_name = '${S}'"
 }
 
+parallel_event_inserts() {
+    tgt -c "select n_tup_ins from pg_stat_user_tables where relid = 'cr.evt'::regclass" | grep -Fxq "$1"
+}
+
+acquire_checkpoint() {
+    local xid=$1 indexed
+    indexed=$(pgcopydb list spool --dir "${work}" --json | jq -er --arg xid "${xid}" '
+        [.[] | select((.xid|tostring) == $xid)] | if length == 1 then .[0].end_lsn else empty end')
+    check 'checkpoint covers the indexed commit and has two worker floors' "${indexed}|16" \
+        "$(parallel_db 'select replay_lsn,length(required_origins) from sentinel where id=1')"
+}
+
+acquire_log_reached() {
+    local marker=$1 output=$2
+    tgt -c "select pg_read_file('${statement_file}', ${statement_offset},
+                  (pg_stat_file('${statement_file}')).size - ${statement_offset})" > "${output}" ||
+        fail 'could not read the target statement log'
+    jq -se --arg db "${db}" --arg marker "${marker}" '
+        any(.[]; .dbname == $db and .application_name == $marker and .message == "statement: select 1")' \
+        "${output}" >/dev/null
+}
+
+acquire_statements() {
+    local phase=$1 marker=acquire_bound_$1 output=${TMPDIR}/$1.json
+    PGAPPNAME=${marker} tgt -c 'select 1' > /dev/null
+    poll "the target log marker for ${phase}" acquire_log_reached "${marker}" "${output}"
+    jq -se --arg db "${db}" --arg phase "${phase}" '
+        [.[] | select(.dbname == $db and .error_severity == "LOG" and
+            ((.application_name // "") | test("^pgcopydb\\[[0-9]+\\] follow apply [01]$")) and
+            (.message | test("^(statement|execute [^:]*):"; "i")))] as $worker |
+        [$worker[] | select(.message | test("pg_replication_origin_session_setup\\s*\\("; "i")) |
+            .application_name[-1:]] | unique as $owners |
+        [$worker[].message | select(test("(?:^|[:;])\\s*(?:insert\\s+into|update|delete\\s+from|truncate)\\s"; "i"))] as $dml |
+        if $owners != ["0", "1"] then error("missing worker origin statements")
+        elif $phase == "refused" and ($dml | length) != 0 then error("worker sent DML before origin acquisition")
+        elif $phase == "released" and (any($dml[]; test("insert\\s+into\\s+\"?cr\"?\\.\"?evt\"?\\s"; "i")) | not)
+            then error("missing target INSERT after origin release")
+        else {phase: $phase, origin_workers: $owners, replay_dml: $dml} end' "${output}" ||
+        fail "invalid target statement evidence for ${phase}"
+}
+
+case_acquire_bound() {
+    local owner backend held_origin="${S}_w1" start elapsed end before progress slot checkpoint rc=0
+    local origin_log=${TMPDIR}/owner.log resume_log=${TMPDIR}/busy.log
+    local seeded seed_xid pending_xid cursor statement_file statement_offset
+    local checkpoint_sql='select replay_lsn,hex(required_origins) from sentinel where id=1'
+    parallel_seed
+    seed_xid=$(src -c "insert into cr.evt values (7000, 'committed') returning xmin::text")
+    poll 'the seed row to commit on the target' parallel_inserted 7000
+    parallel_finish "$(src -c 'select pg_current_wal_flush_lsn()')"
+    acquire_checkpoint "${seed_xid}"
+    before=$(counts tgt "${tables} cr.late cr.stop")
+    progress=$(parallel_origins)
+    slot=$(parallel_slot)
+    checkpoint=$(parallel_db "${checkpoint_sql}")
+    seeded=$(tgt -c 'select count(*) from cr.evt')
+    poll 'target statistics to account for every seeded insert' parallel_event_inserts "${seeded}"
+
+    pending_xid=$(src -c "begin; select pg_current_xact_id()::xid; insert into cr.evt values (7001, 'pending'), (7001, 'pending'); commit")
+    end=$(src -c 'select pg_current_wal_flush_lsn()')
+    check 'two source inserts await resume' 2 "$(src -c 'select count(*) from cr.evt where id=7001')"
+    check 'pending source rows are absent from target' 0 "$(tgt -c 'select count(*) from cr.evt where id=7001')"
+    tgt -c "alter database ${db} set log_statement = 'all'"
+    check 'statement logging is enabled in the fixture database' all "$(tgt -c 'show log_statement')"
+    cursor=$(tgt -F $'\t' -c "select pg_current_logfile('jsonlog'), (pg_stat_file(pg_current_logfile('jsonlog'))).size")
+    IFS=$'\t' read -r statement_file statement_offset <<< "${cursor}"
+    [[ -n ${statement_file} && ${statement_offset} =~ ^[0-9]+$ ]] || fail 'missing target JSON log cursor'
+    mkfifo "${TMPDIR}/owner.in"
+    psql -XqAt -v ON_ERROR_STOP=1 -d "${PGCOPYDB_TARGET_PGURI}" \
+        < "${TMPDIR}/owner.in" > "${origin_log}" 2>&1 &
+    owner=$!
+    exec 9> "${TMPDIR}/owner.in"
+    printf '%s\n' "select pg_replication_origin_session_setup('${held_origin}');" \
+        'select pg_backend_pid();' '\echo held' >&9
+    poll 'the SQL session to acquire the second origin' grep -Fxq held "${origin_log}"
+
+    start=${SECONDS}
+    timeout 60s pgcopydb follow --resume --not-consistent --dir "${work}" --wal-workers 2 --endpos "${end}" \
+        9>&- > "${resume_log}" 2>&1 || rc=$?
+    elapsed=$((SECONDS - start))
+    check 'busy-origin resume exited through public preflight' 3 "${rc}"
+    grep -Fq "Waiting for the session that still holds replication origin \"${held_origin}\" to exit" "${resume_log}" &&
+        grep -Fq "Failed to take replication origin \"${held_origin}\" on the target database" "${resume_log}" ||
+        fail 'the resume did not exhaust retries for the held origin'
+    [[ ${elapsed} -ge 29 ]] || fail "origin acquisition ended early after ${elapsed}s"
+    printf 'Resume refused held origin %s after %ss (minimum 29s)\n' "${held_origin}" "${elapsed}"
+    backend=$(sed -n '/^[0-9][0-9]*$/p' "${origin_log}")
+    [[ ${backend} =~ ^[0-9]+$ ]] || fail 'the holder did not identify one backend'
+    check 'the original holder is still idle' 1 \
+        "$(tgt -c "select count(*) from pg_stat_activity where pid=${backend} and datname=current_database() and state='idle'")"
+    check 'acquire refusal kept all target rows' "${before}" "$(counts tgt "${tables} cr.late cr.stop")"
+    parallel_event_inserts "${seeded}" || fail 'acquire refusal executed a pending insert'
+    echo "Target counted ${seeded} inserts before and after the refusal"
+    check 'acquire refusal kept both origins' "${progress}" "$(parallel_origins)"
+    check 'acquire refusal kept the checkpoint and floors' "${checkpoint}" "$(parallel_db "${checkpoint_sql}")"
+    check 'acquire refusal kept source slot confirmation' "${slot}" "$(parallel_slot)"
+    acquire_statements refused
+    statement_offset=$(tgt -c "select (pg_stat_file('${statement_file}')).size")
+    [[ ${statement_offset} =~ ^[0-9]+$ ]] || fail 'invalid target JSON log offset after refusal'
+
+    printf '%s\n' '\q' >&9
+    exec 9>&-
+    wait "${owner}"
+    parallel_resume "${end}"
+    acquire_checkpoint "${pending_xid}"
+    acquire_statements released
+    check 'both pending inserts committed after the owner exited' 2 "$(tgt -c 'select count(*) from cr.evt where id=7001')"
+    poll 'target statistics to count both inserts after release' parallel_event_inserts "$((seeded + 2))"
+}
+
 parallel_origins() {
     tgt -c "select roname || '|' || pg_replication_origin_progress(roname, true)
             from pg_replication_origin where roname in ('${S}', '${S}_w1') order by roname"

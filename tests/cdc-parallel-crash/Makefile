@@ -1,6 +1,11 @@
 # Copyright (c) 2021 The PostgreSQL Global Development Group.
 # Licensed under the PostgreSQL License.
 
+ifeq ($(filter-out all acquire-bound,$(CASE)),)
+export PGCOPYDB_TEST_LOG_COLLECTOR = on
+export PGCOPYDB_TEST_LOG_DESTINATION = jsonlog
+endif
+
 test:
 ifneq ($(filter between-origins before-marker,$(CASE)),)
 	$(MAKE) -C ../cdc-parallel-endpos CASE="$(CASE)"

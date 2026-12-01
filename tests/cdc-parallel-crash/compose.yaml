@@ -27,6 +27,10 @@ services:
       POSTGRES_PASSWORD: h4ckm3
       POSTGRES_HOST_AUTH_METHOD: trust
     command: >
+      -c logging_collector=${PGCOPYDB_TEST_LOG_COLLECTOR:-off}
+      -c log_destination=${PGCOPYDB_TEST_LOG_DESTINATION:-stderr}
+      -c log_rotation_age=0
+      -c log_rotation_size=0
       -c ssl=on
       -c ssl_cert_file=/etc/ssl/certs/ssl-cert-snakeoil.pem
       -c ssl_key_file=/etc/ssl/private/ssl-cert-snakeoil.key

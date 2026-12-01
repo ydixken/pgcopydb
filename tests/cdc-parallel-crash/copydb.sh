@@ -18,7 +18,7 @@ case "${tc}" in
     all)
         for one in cleanup receive worker start removal power restore \
             asg-unsynced asg-nodir asg-nodir-kept asg-durable truncate \
-            before-commit after-commit before-w zero-row wait-peer fact-before-assignment fact-after-assignment; do
+            before-commit after-commit before-w zero-row wait-peer acquire-bound fact-before-assignment fact-after-assignment; do
             bash "$0" "${one}"
         done
         exit 0
@@ -28,7 +28,7 @@ case "${tc}" in
         ;;
     cleanup | receive | worker | start | removal | power | restore | \
     asg-unsynced | asg-nodir | asg-nodir-kept | asg-durable | truncate | \
-    before-commit | after-commit | before-w | fact-before-assignment | fact-after-assignment) ;;
+    before-commit | after-commit | before-w | acquire-bound | fact-before-assignment | fact-after-assignment) ;;
     *)
         echo "Unknown crash case: ${tc}" >&2
         exit 1
