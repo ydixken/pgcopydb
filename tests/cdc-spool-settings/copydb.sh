@@ -178,7 +178,7 @@ run_case() {
 }
 
 run_parallel() {
-    local worker sender seq2 end want got
+    local worker sender seq2 end want got start flush
     local label=parallel
     TMPDIR=$(mktemp -d /tmp/spool-settings-parallel.XXXXXX)
     export TMPDIR PGCOPYDB_FOLLOW_MODE=performance
@@ -193,6 +193,8 @@ run_parallel() {
     src 'create table s(ts timestamptz, b bytea, v integer, primary key(ts,b))'
     # A bytea identity serializes the table. The timestamp-only identity tests row-key dispatch.
     src 'create table witness(ts timestamptz primary key, v integer)'
+    src 'create table duplicates(v integer); alter table duplicates replica identity full;
+         insert into duplicates values (7)'
     setsid pgcopydb clone --follow --verbose --wal-workers 2 --dir "${dir}" >"${TMPDIR}/parallel.log" 2>&1 &
     receive_pid=$!
     until_true 90 'parallel dispatcher did not start' grep -q 'Started single-slot dispatch process' "${TMPDIR}/parallel.log"
@@ -243,15 +245,36 @@ run_parallel() {
         until_true 30 'second worker did not apply before the paused insert' peer_ahead
     fi
     kill -CONT "${worker}"
+    # Keep this insert outside the three transactions used to test key assignment.
+    src 'insert into duplicates values (7)'
     end=$(src 'select pg_current_wal_flush_lsn()')
     pgcopydb stream sentinel set endpos --dir "${dir}" "${end}"
     wait_receive "${label}" 120
     want=$(src "select extract(epoch from ts),encode(b,'hex'),s.v,witness.v from s join witness using(ts)")
     got=$(tgt "select extract(epoch from ts),encode(b,'hex'),s.v,witness.v from s join witness using(ts)")
     [[ -n ${want} && ${want} == "${got}" ]] || fail 'paused-worker replay differs after reconnect'
+    grep -qF 'Target relation "public"."duplicates" is keyless' "${TMPDIR}/parallel.log" ||
+        fail 'duplicate rows did not use keyless dispatch'
     # The checksum workers serialize values as text. Give both databases the same formats.
     PGOPTIONS='-c TimeZone=UTC -c bytea_output=hex' pgcopydb compare data --dir "${TMPDIR}/compare" \
         >"${TMPDIR}/compare.log" 2>&1
+    want=$(src "select string_agg(v::text, ',' order by v) from duplicates")
+    got=$(tgt "select string_agg(v::text, ',' order by v) from duplicates")
+    [[ ${want} == '7,7' && ${got} == "${want}" ]] || fail "keyless rows after reconnect: source [${want}], target [${got}]"
+    want="pgcopydb=${end},pgcopydb_w1=${end}"
+    got=$(tgt "select string_agg(roname || '=' || pg_replication_origin_progress(roname, true),
+                                ',' order by roname collate \"C\")
+               from pg_replication_origin where roname in ('pgcopydb', 'pgcopydb_w1')")
+    [[ ${got} == "${want}" ]] || fail "final origins after reconnect: expected [${want}], got [${got}]"
+    start=$(pgcopydb stream sentinel get --startpos --dir "${dir}")
+    flush=$(pgcopydb stream sentinel get --flush-lsn --dir "${dir}")
+    slot_inactive() { [[ $(walsender) == 0 ]]; }
+    until_true 30 'source slot remained active after reconnect' slot_inactive
+    got=$(src "select confirmed_flush_lsn from pg_replication_slots
+               where slot_name='pgcopydb' and database=current_database() and plugin='pgoutput'
+                 and not active and confirmed_flush_lsn between '${start}'::pg_lsn and '${flush}'::pg_lsn")
+    [[ -n ${got} ]] || fail "source slot confirmation outside [${start},${flush}] after reconnect"
+    echo "Reconnect settled with keyless rows [7,7], origins [${want}], and inactive slot ${got} in [${start},${flush}]"
     pgcopydb stream cleanup --dir "${dir}"
     echo 'PASS: paused-worker replay after reconnect'
 }

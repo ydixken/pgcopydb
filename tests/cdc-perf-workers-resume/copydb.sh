@@ -228,6 +228,7 @@ assigned_worker() {
 kills() {
     begin_case kills
     local dir=/tmp/kills/run log lsn apid rpid tables row segment seq assignment previous
+    local end start flush
     tables='rs.acct rs.evt rs.hot rs.p1 rs.p2'
     local ww=(--wal-workers 3)
 
@@ -331,6 +332,18 @@ SQL
     pgcopydb stream sentinel set endpos --current --dir "${dir}" > /dev/null
     finished "${log}"
     grep -qF 'Follow mode is now done, 3 WAL workers reached endpos' "${log}" || fail 'not every worker reached endpos'
+
+    end=$(lite "${dir}/schema/source.db" 'select endpos from sentinel where id = 1')
+    check 'final durable worker origins' "${S}=${end},${S}_w1=${end},${S}_w2=${end}" \
+          "$(tgt -c "select string_agg(roname || '=' || pg_replication_origin_progress(roname, true),
+                                       ',' order by roname collate \"C\")
+                     from pg_replication_origin where roname in ('${S}', '${S}_w1', '${S}_w2')")"
+    start=$(lite "${dir}/schema/source.db" 'select startpos from sentinel where id = 1')
+    flush=$(lite "${dir}/schema/source.db" 'select flush_lsn from sentinel where id = 1')
+    check "inactive source slot confirmation is between ${start} and ${flush}" t \
+          "$(src -c "select confirmed_flush_lsn between '${start}'::pg_lsn and '${flush}'::pg_lsn
+                     from pg_replication_slots where slot_name = '${S}' and database = current_database()
+                       and plugin = 'pgoutput' and not active")"
 
     check 'per-table counts and contents' "$(counts src "${tables}")" "$(counts tgt "${tables}")"
     check 'keyless rows applied once' 0 \

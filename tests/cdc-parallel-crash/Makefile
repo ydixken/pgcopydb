@@ -2,7 +2,15 @@
 # Licensed under the PostgreSQL License.
 
 test:
+ifneq ($(filter between-origins before-marker,$(CASE)),)
+	$(MAKE) -C ../cdc-parallel-endpos CASE="$(CASE)"
+else
 	PGCOPYDB_TEST_MUTANT_SUBDIR=phase2 bash ../run-mutants.sh
+ifeq ($(filter-out all,$(CASE)),)
+	$(MAKE) -C ../cdc-parallel-endpos CASE=between-origins
+	$(MAKE) -C ../cdc-parallel-endpos CASE=before-marker
+endif
+endif
 
 down:
 	docker compose down -v --remove-orphans

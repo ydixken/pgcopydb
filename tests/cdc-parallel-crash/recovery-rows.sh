@@ -186,21 +186,27 @@ SQL
 }
 
 zero_row() {
-    local zero zero_lsn next current
+    local zero zero_lsn next current prior observed
     hold 0
     src -c "update ${schema}.gate set value = 1 where id = 0"
     poll 'worker 0 to hold W' blocked 0 0
 
     hold 1
+    prior=$(origin _w1)
     zero=$(txn "update ${schema}.excluded set value = 'updated' where id = 1;
                 delete from ${schema}.excluded where id = 1")
     poll 'zero-row group to be indexed' recorded "${zero}"
     zero_lsn=$(record "${zero}" | cut -f3)
+    check 'indexed zero-row group follows the worker origin' t \
+        "$(src -c "select '0/0'::pg_lsn < '${prior}'::pg_lsn and '${prior}'::pg_lsn < '${zero_lsn}'::pg_lsn")"
     poll 'zero-row group assignment' assigned "${zero}"
     check 'zero-row group worker' 1 "$(assignment "${zero}")"
     src -c "update ${schema}.gate set value = 1 where id = 1"
     poll 'worker 1 to reach its next group' blocked 1 1
-    check 'acknowledged zero-row group advanced its origin' "${zero_lsn}" "$(origin _w1)"
+    observed=$(origin _w1)
+    [[ ${observed} == "${prior}" || ${observed} == "${zero_lsn}" ]] ||
+        fail "unexpected zero-row worker origin ${observed} (prior ${prior}, commit ${zero_lsn})"
+    check 'acknowledged zero-row group advanced its origin' "${zero_lsn}" "${observed}"
     current=$(replay)
     check 'the replay watermark is below the acknowledged group' t \
         "$(src -c "select '${current}'::pg_lsn < '${zero_lsn}'::pg_lsn")"
