@@ -377,22 +377,24 @@ SQL
 assignment_resume() {
     begin_case assignment
     local dir=/tmp/assignment/run log=/tmp/assignment/clone.log
-    local w1 debugger blocker w segment seq commit_lsn held_w seed ended rc
+    local w1 debugger blocker w segment seq commit_lsn held_w start seed ended rc
     src -c 'create table pending(id integer primary key)' \
         -c 'create table committed(id integer primary key)'
     pgcopydb clone --follow --wal-workers 3 --dir "${dir}" >"${log}" 2>&1 &
     pid=$!
     running
+    start=$(slot_lsn "${dir}")
     src -c 'insert into pending values(1)'
     for _ in $(seq 160); do
         seed=$(tgt -c "select pg_replication_origin_progress('${S}', true)")
         held_w=$(pgcopydb stream sentinel get --replay-lsn --dir "${dir}")
-        [[ $(tgt -c 'select count(*) from pending') == 1 && ${held_w} == "${seed}" ]] && break
+        [[ ${seed} != "${start}" && ${held_w} == "${seed}" &&
+           $(tgt -c 'select count(*) from pending') == 1 ]] && break
         sleep 0.2
     done
     check 'seed reached target' 1 "$(tgt -c 'select count(*) from pending')"
     check 'seed checkpoint exceeds the original slot position' t \
-          "$(src -c "select '${seed}'::pg_lsn > '$(slot_lsn "${dir}")'::pg_lsn")"
+          "$(src -c "select '${seed}'::pg_lsn > '${start}'::pg_lsn")"
     check 'seed reached stored W' "${seed}" "${held_w}"
 
     # The earlier pending commit keeps W below the durable commit on worker 1.
