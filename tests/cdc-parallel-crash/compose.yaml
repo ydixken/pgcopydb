@@ -45,6 +45,26 @@ services:
       PGCOPYDB_OUTPUT_PLUGIN: pgoutput
       PGCOPYDB_FOLLOW_MODE: performance
       CASE: ${CASE:-all}
+      PGCOPYDB_TEST_BINARY_DIR:
+    volumes:
+      - mutant-artifacts:/mutants:ro
     depends_on:
       - source
       - target
+
+  mutants:
+    build:
+      context: ../..
+      target: build
+      args:
+        PGVERSION: ${PGVERSION:-16}
+    command: [bash, /usr/src/pgcopydb/tests/build-mutants.sh, cdc-parallel-crash, phase2]
+    environment:
+      PGCOPYDB_TEST_MUTANT:
+    volumes:
+      - mutant-artifacts:/mutants
+
+volumes:
+  mutant-artifacts:
+    external: true
+    name: "${PGCOPYDB_TEST_MUTANT_VOLUME:?}"

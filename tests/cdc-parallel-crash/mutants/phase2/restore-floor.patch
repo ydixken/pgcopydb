@@ -1,0 +1,13 @@
+# case: restore
+# check: parallel restore accepted an origin below its pruned assignment floor
+--- a/src/bin/pgcopydb/ld_checkpoint.c
++++ b/src/bin/pgcopydb/ld_checkpoint.c
+@@ -54,7 +54,7 @@
+ 			log_error("Initial checkpoint requires a common worker origin");
+ 			return false;
+ 		}
+-		if (published < checkpoint->required[i])
++		if (false && published < checkpoint->required[i])
+ 		{
+ 			log_error(
+ 				"Refusing to resume: worker %u origin %X/%X is below its checkpoint floor %X/%X",

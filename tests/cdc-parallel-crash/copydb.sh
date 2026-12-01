@@ -9,16 +9,26 @@ set -euo pipefail
 # the one worker is checked. cr.evt has no key, so a transaction applied
 # twice shows as a row count difference.
 
+if [[ -n ${PGCOPYDB_TEST_BINARY_DIR:-} ]]; then
+    export PATH="${PGCOPYDB_TEST_BINARY_DIR}:${PATH}"
+fi
 tc=${1:-${CASE:-all}}
 
 case "${tc}" in
     all)
-        for one in cleanup receive worker start removal power; do
+        for one in cleanup receive worker start removal power restore \
+            asg-unsynced asg-nodir asg-nodir-kept asg-durable truncate \
+            before-commit after-commit before-w zero-row wait-peer fact-before-assignment fact-after-assignment; do
             bash "$0" "${one}"
         done
         exit 0
         ;;
-    cleanup | receive | worker | start | removal | power) ;;
+    zero-row | wait-peer)
+        CASE=${tc} exec bash "$(dirname "$0")/recovery-rows.sh"
+        ;;
+    cleanup | receive | worker | start | removal | power | restore | \
+    asg-unsynced | asg-nodir | asg-nodir-kept | asg-durable | truncate | \
+    before-commit | after-commit | before-w | fact-before-assignment | fact-after-assignment) ;;
     *)
         echo "Unknown crash case: ${tc}" >&2
         exit 1
@@ -30,7 +40,7 @@ export XDG_DATA_HOME=${TMPDIR}/cdc
 mkdir -p "${TMPDIR}"
 
 S=pgcopydb
-db=c_${tc}
+db=c_${tc//-/_}
 spool=${XDG_DATA_HOME}/${S}
 src_base=${PGCOPYDB_SOURCE_PGURI%/*}
 tgt_base=${PGCOPYDB_TARGET_PGURI%/*}
@@ -367,7 +377,7 @@ equal_target() {
 # the fixture: one keyed table, one keyless canary, one serial table, and one
 # table whose first change comes mid-run, for a relation record of its own
 #
-setup() {
+setup_databases() {
     psql -X -q -v ON_ERROR_STOP=1 -d "${src_base}/postgres" -c "create database ${db}"
     psql -X -q -v ON_ERROR_STOP=1 -d "${tgt_base}/postgres" -c "create database ${db}"
     export PGCOPYDB_SOURCE_PGURI=${src_base}/${db}
@@ -393,7 +403,10 @@ insert into cr.hot(n) select i from generate_series(1, 100) i;
 insert into cr.acct select i, 0 from generate_series(0, 49) i;
 insert into cr.evt select i, 'seed' from generate_series(-10, 0) i;
 SQL
+}
 
+setup() {
+    setup_databases
     pgcopydb snapshot --follow --plugin pgoutput \
             > "${TMPDIR}/snapshot.out" 2> "${TMPDIR}/snapshot.log" &
     snapshot_pid=$!
@@ -930,5 +943,11 @@ SQL
           "${before}" "$(counts tgt "${tables}")"
 }
 
+# shellcheck source=parallel.sh
+source "$(dirname "$0")/parallel.sh"
+if [[ ${tc} == fact-before-assignment || ${tc} == fact-after-assignment ]]; then
+    # shellcheck source=facts-recovery.sh
+    source "$(dirname "$0")/facts-recovery.sh"
+fi
 case_"${tc//-/_}"
 echo "PASS [${tc}]"

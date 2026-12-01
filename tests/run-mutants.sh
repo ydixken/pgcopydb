@@ -4,12 +4,15 @@ set -euo pipefail
 
 selector=${CASE:-all}
 pg=${PGVERSION:-16}
+mutant_subdir=${PGCOPYDB_TEST_MUTANT_SUBDIR:-}
+[[ -z $mutant_subdir || $mutant_subdir =~ ^[a-z0-9][a-z0-9-]*$ ]]
+mutant_dir=mutants${mutant_subdir:+/$mutant_subdir}
 shopt -s nullglob
-patches=(mutants/*.patch)
+patches=("$mutant_dir/"*.patch)
 selected=
-if [[ $selector != all && $selector =~ ^[a-z0-9][a-z0-9-]*$ && -f mutants/$selector.patch ]]; then
+if [[ $selector != all && $selector =~ ^[a-z0-9][a-z0-9-]*$ && -f $mutant_dir/$selector.patch ]]; then
     selected=$selector
-    patches=("mutants/$selected.patch")
+    patches=("$mutant_dir/$selected.patch")
 fi
 if [[ $selector == all && ! -f ${patches[0]:-} ]]; then
     echo 'No mutant patches found' >&2
