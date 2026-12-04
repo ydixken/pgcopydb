@@ -6,8 +6,10 @@ set -euo pipefail
 # A foreign key that rows of the target violate no longer fails the clone: it
 # is created NOT VALID and reported in schema/fkeys-violated.json. Where NOT
 # VALID is refused, on a partitioned table before Postgres 18, the foreign key
-# is reported and left out. PGCOPYDB_FAIL_ON_FK_VIOLATION=true keeps the old
-# behaviour, where one violation fails the post-data restore.
+# is reported, left out, and the run exits 122 once its other steps are done.
+# A resume reports it again from the report file, including one that skips
+# post-data. PGCOPYDB_FAIL_ON_FK_VIOLATION=true keeps the old behaviour, where
+# one violation fails the post-data restore.
 
 SRC=${PGCOPYDB_SOURCE_PGURI}
 TGT=${PGCOPYDB_TARGET_PGURI}
@@ -20,12 +22,27 @@ fkey() {
                          and conrelid = '$2'::regclass), 'missing')"
 }
 
+# logged pattern file: yes when the log matches pattern
+logged() { grep -qE "$1" "$2" && echo yes || echo no; }
+
 pgcopydb ping
 
 sql "${SRC}" -1 -f /usr/src/pgcopydb/source.sql
 
+# Postgres 18 creates a NOT VALID foreign key on a partitioned table, 13 to 17
+# refuse it with 42809, which leaves the foreign key out and exits 122
+if [ "$(sql "${TGT}" -c 'show server_version_num')" -ge 180000 ]; then
+    want_pt=false action_pt='not valid' want_rc=0
+else
+    want_pt=missing action_pt='not created' want_rc=122
+fi
+
 dir=/tmp/fk-violation
-pgcopydb clone --dir "${dir}" --drop-if-exists --no-owner
+log=/tmp/fk-violation.log
+rc=0
+pgcopydb clone --dir "${dir}" --drop-if-exists --no-owner > "${log}" 2>&1 || rc=$?
+cat "${log}"
+check 'clone exit code' "${want_rc}" "${rc}"
 
 check 'violated foreign key' false "$(fkey child_parent_fk fkv.child)"
 check 'valid foreign key' true "$(fkey ok_pid_fkey fkv.ok)"
@@ -34,22 +51,75 @@ check 'comment on the violated foreign key' 'a child needs a parent' \
       "$(sql "${TGT}" -c "select obj_description(oid, 'pg_constraint') from pg_constraint where conname = 'child_parent_fk'")"
 check 'orphan row on the target' 1 \
       "$(sql "${TGT}" -c 'select count(*) from fkv.child where pid = 999999')"
-
-if [ "$(sql "${TGT}" -c 'show server_version_num')" -ge 180000 ]; then
-    want_pt=false action_pt='not valid'
-else
-    want_pt=missing action_pt='not created'
-fi
 check 'violated foreign key on a partitioned table' "${want_pt}" "$(fkey pt_parent_fk fkv.pt)"
 
+# the lookup matches the pg_restore list name against "schema table constraint
+# ", so the row of "sp fk" answers for "sp fk one" unless what follows the
+# prefix is the owner alone
+check 'satisfied foreign key whose name is a prefix' true "$(fkey 'sp fk' fkv.sp)"
+check 'violated foreign key that holds that prefix' false \
+      "$(fkey 'sp fk one' fkv.sp)"
+
 report="${dir}/schema/fkeys-violated.json"
-check 'reported foreign keys' 2 "$(wc -l < "${report}")"
+check 'reported foreign keys' 3 "$(wc -l < "${report}")"
 check 'action on fkv.child' 'not valid' \
       "$(grep child_parent_fk "${report}" | jq -r .action)"
+check 'action on fkv.sp' 'not valid' \
+      "$(grep 'sp fk one' "${report}" | jq -r .action)"
 check 'action on fkv.pt' "${action_pt}" \
       "$(grep pt_parent_fk "${report}" | jq -r .action)"
 check 'reported key' 'Key (pid)=(999999) is not present in table "parent".' \
       "$(grep child_parent_fk "${report}" | jq -r .detail)"
+
+# the consuming operator classifies log lines, so the prefix is a contract
+if [ "${want_rc}" -ne 0 ]; then
+    check 'the error line names the foreign key left out' yes \
+          "$(logged 'Foreign key not created: .*pt_parent_fk' "${log}")"
+else
+    check 'no foreign key was left out' no \
+          "$(logged 'Foreign key not created: ' "${log}")"
+fi
+
+#
+# a second attempt, as after an attempt that died before post-data finished:
+# the pass runs again over a target that already holds foreign keys NOT VALID.
+# Creating one of those returns 42710 and reads as "already existed", so the
+# lookup is the only place that can report it.
+#
+sqlite3 -init /dev/null -batch "${dir}/schema/source.db" \
+        "update timings set done_time_epoch = null where label = 'Finalize Schema'"
+
+log2=/tmp/fk-violation-again.log
+rc=0
+pgcopydb clone --dir "${dir}" --resume --not-consistent --no-owner \
+         > "${log2}" 2>&1 || rc=$?
+cat "${log2}"
+check 'second attempt exit code' "${want_rc}" "${rc}"
+check 'the foreign key left NOT VALID is reported again' 2 \
+      "$(grep -c child_parent_fk "${report}" || true)"
+check 'the report says where it came from' \
+      'a previous attempt created it NOT VALID' \
+      "$(grep child_parent_fk "${report}" | tail -1 | jq -r .message)"
+check 'it is still NOT VALID' false "$(fkey child_parent_fk fkv.child)"
+check 'the NOT VALID foreign key of the source is not reported' 0 \
+      "$(grep -c nv_parent_fk "${report}" || true)"
+
+#
+# a resume that skips post-data reports what the report file holds: the pass
+# that found those foreign keys never runs again, so nothing else can
+#
+log3=/tmp/fk-violation-skip.log
+rc=0
+pgcopydb clone --dir "${dir}" --resume --not-consistent --no-owner \
+         > "${log3}" 2>&1 || rc=$?
+cat "${log3}"
+check 'post-data was skipped' yes \
+      "$(logged 'Skipping pg_restore for --section=post-data' "${log3}")"
+check 'resume exit code' "${want_rc}" "${rc}"
+if [ "${want_rc}" -ne 0 ]; then
+    check 'the resume names the foreign key left out' yes \
+          "$(logged 'Foreign key not created: .*pt_parent_fk' "${log3}")"
+fi
 
 # the old behaviour stays one variable away
 rc=0

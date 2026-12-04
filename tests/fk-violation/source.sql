@@ -27,7 +27,17 @@ alter table fkv.nv
   add constraint nv_parent_fk foreign key (pid) references fkv.parent (id)
   not valid;
 
+-- "sp fk" is satisfied and "sp fk one" is not, so the one-at-a-time pass looks
+-- "sp fk one" up while "sp fk" is already on the target.
+create table fkv.sp (id bigint primary key, pid bigint, qid bigint);
+alter table fkv.sp
+  add constraint "sp fk" foreign key (pid) references fkv.parent (id);
+alter table fkv.sp
+  add constraint "sp fk one" foreign key (qid) references fkv.parent (id);
+insert into fkv.sp select g, g, g from generate_series(1, 50) g;
+
 set session_replication_role = replica;
 insert into fkv.child values (100000, 999999, 'orphan');
 insert into fkv.pt values (5000, 888888);
+insert into fkv.sp values (100000, 1, 666666);
 reset session_replication_role;
