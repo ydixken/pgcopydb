@@ -66,6 +66,25 @@ fkeys() {
 
 fkoids() { sql "$1" -c "select string_agg(oid::text, ' ' order by oid) ${FKEYS}"; }
 
+# fkvalid uri: the convalidated flag of each foreign key, read from the catalog
+# because a count in the log cannot tell a key this run made from one it found
+fkvalid() {
+    sql "$1" -c "select string_agg(conname || '=' || convalidated, ' '
+                   order by conrelid::regclass::text, conname) ${FKEYS}"
+}
+
+# skipped_fkeys: what --skip-fk-validation must leave on the target. Every
+# foreign key the source holds valid arrives NOT VALID, except on a partitioned
+# table before Postgres 18, where Postgres refuses NOT VALID and the scan runs.
+# Derived from the source, so no constraint name is spelled out twice.
+skipped_fkeys() {
+    local refused=false
+    [ "${version}" -lt 180000 ] && refused=true
+    sql "${SRC}" -c "select string_agg(conname || '=' || (convalidated and
+                       ${refused} and conrelid::regclass::text like 'fk.pc%'),
+                       ' ' order by conrelid::regclass::text, conname) ${FKEYS}"
+}
+
 nofk() { check "${label} foreign keys on the target $1" 0 "$(sql "${TGT}" -c "select count(*) ${FKEYS}")"; }
 
 comment() { sql "$1" -c "select obj_description(oid, 'pg_constraint') ${FKEYS} and conname = 'child_parent_fk'"; }
@@ -139,8 +158,8 @@ waiting() {
     fail "no apply session waits on the lock held on $1"
 }
 
-# start label N list: a fresh clone --follow with N WAL workers, until every
-# worker applies
+# start label N list [options]: a fresh clone --follow with N WAL workers,
+# until every worker applies
 start() {
     label=$1
     dir=/tmp/$1
@@ -149,7 +168,7 @@ start() {
     sql "${TGT}" -c 'drop schema if exists fk cascade' > /dev/null
 
     pgcopydb clone --follow --dir "${dir}" --wal-workers "$2" \
-             ${3:+--wal-high-traffic-tables "$3"} > "${log}" 2>&1 &
+             ${3:+--wal-high-traffic-tables "$3"} ${4:-} > "${log}" 2>&1 &
     pid=$!
 
     for _ in $(seq 240); do
@@ -161,11 +180,13 @@ start() {
         fail "the apply of $2 WAL workers did not start"
 }
 
-# resume name: follow --resume of the last run, with its worker options
+# resume name [options]: follow --resume of the last run, with its worker
+# options
 resume() {
     log=/tmp/${label}-$1.log
     pgcopydb follow --resume --not-consistent --dir "${dir}" \
-             --wal-workers 3 --wal-high-traffic-tables "${HT}" > "${log}" 2>&1 &
+             --wal-workers 3 --wal-high-traffic-tables "${HT}" ${2:-} \
+             > "${log}" 2>&1 &
     pid=$!
 }
 
@@ -364,5 +385,78 @@ fi
 grep -F 'Foreign keys are pending' "${log}" || fail 'no pending foreign keys warning'
 cleanup
 echo "OK a foreign key on the target fails the TRUNCATE of worker 0, exit ${rc}"
+
+#
+# --skip-fk-validation on the other creation path: with WAL workers the foreign
+# keys are not created during post-data but after endpos, so this is the only
+# place that exercises copydb_target_restore_fkeys with the flag
+#
+start skip 3 "${HT}" --skip-fk-validation
+nofk 'after post-data with the flag'
+
+sql "${SRC}" -c "insert into fk.parent values (7001, 'skipped')" \
+             -c "insert into fk.child values (7001, 7001, 'skipped')"
+pgcopydb stream sentinel set endpos --dir "${dir}" "$(flush_lsn)" > /dev/null
+finish 120
+[ "${rc}" -eq 0 ] || fail "clone --follow --skip-fk-validation exit ${rc}"
+check 'skip tables' "$(digest "${SRC}")" "$(digest "${TGT}")"
+check 'skip foreign keys arrive unvalidated' "$(skipped_fkeys)" "$(fkvalid "${TGT}")"
+check 'skip changed what the source holds' no \
+      "$([ "$(fkvalid "${SRC}")" = "$(fkvalid "${TGT}")" ] && echo yes || echo no)"
+check 'skip comment on child_parent_fk' "$(comment "${SRC}")" "$(comment "${TGT}")"
+test -f "${dir}/schema/fkeys.done" || fail 'no foreign key done file with the flag'
+cat "${dir}/schema/fkeys-unvalidated.json"
+check 'skip reports child_parent_fk' 'not valid' \
+      "$(grep child_parent_fk "${dir}/schema/fkeys-unvalidated.json" | jq -r .action)"
+if [ "${version}" -lt 180000 ]; then
+    check 'skip reports the refusal on the partitioned table' 42809 \
+          "$(grep -F 'pc_rid_fkey' "${dir}/schema/fkeys-unvalidated.json" | jq -r .sqlstate)"
+fi
+oids=$(fkoids "${TGT}")
+echo "OK the foreign keys of the WAL worker pass arrive unvalidated"
+
+#
+# the done file marks the pass as finished before anything else runs again, so
+# a resume creates nothing and validates nothing, although it carries no flag
+#
+resume skip-rerun
+finish 60
+[ "${rc}" -eq 0 ] || fail "follow --resume exit ${rc}"
+grep -F 'Skipping foreign keys, created on a previous run' "${log}" ||
+    fail 'the resume did not skip the foreign keys'
+check 'skip foreign keys after the resume' "${oids}" "$(fkoids "${TGT}")"
+check 'skip foreign keys are still unvalidated' "$(skipped_fkeys)" "$(fkvalid "${TGT}")"
+
+#
+# without the done file the pass runs again. Carrying the flag it finds every
+# foreign key already NOT VALID and leaves it alone.
+#
+rm "${dir}/schema/fkeys.done"
+resume skip-again --skip-fk-validation
+finish 60
+[ "${rc}" -eq 0 ] || fail "follow --resume --skip-fk-validation exit ${rc}"
+check 'the keys stay unvalidated when the resume carries the flag' \
+      "$(skipped_fkeys)" "$(fkvalid "${TGT}")"
+check 'no violation is reported for intact rows' no \
+      "$(test -f "${dir}/schema/fkeys-violated.json" && echo yes || echo no)"
+test -f "${dir}/schema/fkeys.done" || fail 'no foreign key done file after the pass'
+
+#
+# and a resume that does not carry the flag validates them again: this path
+# restores with --clean --if-exists, so the pass drops each foreign key and
+# creates it as the dump has it, with the scan the flag was there to avoid.
+# Nothing is lost and nothing is reported, but a continued run that wants the
+# skip has to pass the flag again.
+#
+rm "${dir}/schema/fkeys.done"
+resume skip-validated
+finish 60
+[ "${rc}" -eq 0 ] || fail "follow --resume exit ${rc}"
+check 'a resume without the flag leaves them as the source has them' \
+      "$(fkvalid "${SRC}")" "$(fkvalid "${TGT}")"
+check 'and reports no violation either' no \
+      "$(test -f "${dir}/schema/fkeys-violated.json" && echo yes || echo no)"
+cleanup
+echo "OK the done file holds, and a resume without the flag validates again"
 
 no_pgcopydb 'the suite'
