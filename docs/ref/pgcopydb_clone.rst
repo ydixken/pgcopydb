@@ -708,6 +708,11 @@ The following options are available to ``pgcopydb clone``:
   in the work directory, so a run that starts from an empty one treats a
   ``NOT VALID`` foreign key it finds on the target as one it did not make.
 
+  A resumed run carries this option only when you pass it again, as with every
+  other option: pgcopydb reads them from the command line and not from the work
+  directory. A continued run without it does not validate those foreign keys,
+  it leaves them where the report says they belong.
+
   Where Postgres refuses ``NOT VALID``, on a partitioned table before Postgres
   18, the foreign key is created with its scan, which is slow but complete, and
   reported with that reason. The run does not fail for it. Should that scan then
@@ -715,9 +720,13 @@ The following options are available to ``pgcopydb clone``:
   other: it goes to ``schema/fkeys-violated.json`` and the rules of
   ``PGCOPYDB_FAIL_ON_FK_VIOLATION`` apply.
 
-  This option and ``PGCOPYDB_FAIL_ON_FK_VIOLATION`` answer for different
-  things. A foreign key created ``NOT VALID`` cannot be violated by the rows
-  already there, because Postgres does not look at them.
+  Everywhere else this option hides a violation rather than reporting one. The
+  rows of the target are never read, so a foreign key that they violate is
+  created ``NOT VALID``, the run exits 0, and nothing names it. That is the
+  trade this option asks for, and it is why pgcopydb refuses to run with both
+  this option and ``PGCOPYDB_FAIL_ON_FK_VIOLATION=true``: the first declines
+  the check that the second one acts on, and serving one of them quietly would
+  leave you with a gate that cannot fire.
 
   The command ``pgcopydb copy db`` takes this option too.
 
@@ -1112,6 +1121,10 @@ PGCOPYDB_FAIL_ON_FK_VIOLATION
    and reported in ``schema/fkeys-violated.json``. A foreign key that is
    left out makes the command exit with code 122 once its other steps are
    done.
+
+   Setting this variable to true and passing ``--skip-fk-validation`` is
+   refused: that option declines the check that this variable acts on, so
+   the gate it asks for could never fire.
 
 PGCOPYDB_SKIP_VACUUM
 
