@@ -23,6 +23,16 @@ alter table fks.nv
   add constraint nv_parent_fk foreign key (pid) references fks.parent (id)
   not valid;
 
+-- A constraint name carries any 63 bytes, the keywords of the rewrite
+-- included, and pg_restore writes that name into a comment, a DROP and an ADD
+-- alike. Both of these must be read as data, not as syntax.
+create table fks.q (id bigint primary key, pid bigint, qid bigint);
+alter table fks.q
+  add constraint "fk NOT VALID yet" foreign key (pid) references fks.parent (id);
+alter table fks.q
+  add constraint "fk ADD CONSTRAINT x" foreign key (qid) references fks.parent (id);
+insert into fks.q select g, g, g from generate_series(1, 10) g;
+
 -- no primary key: post-data restores a partitioned table's own primary key
 -- again on a rerun, which fails with "multiple primary keys" (issue #59).
 -- Postgres before 18 refuses NOT VALID here, which is the fallback to a scan.
