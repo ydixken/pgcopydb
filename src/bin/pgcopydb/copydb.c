@@ -457,6 +457,9 @@ copydb_prepare_dump_paths(CopyFilePaths *cfPaths, DumpPaths *dumpPaths)
 	sformat(dumpPaths->fkViolationsFilename, MAXPGPATH, "%s/%s",
 			cfPaths->schemadir, "fkeys-violated.json");
 
+	sformat(dumpPaths->fkUnvalidatedFilename, MAXPGPATH, "%s/%s",
+			cfPaths->schemadir, "fkeys-unvalidated.json");
+
 	sformat(dumpPaths->ownPubsFilename, MAXPGPATH, "%s/%s",
 			cfPaths->schemadir, "own-publications.txt");
 
@@ -536,6 +539,7 @@ copydb_init_specs(CopyDataSpec *specs,
 		.skipAnalyze = options->skipAnalyze,
 		.skipDBproperties = options->skipDBproperties,
 		.skipCtidSplit = options->skipCtidSplit,
+		.skipFKValidation = options->skipFKValidation,
 		.noRolesPasswords = options->noRolesPasswords,
 		.failFast = options->failFast,
 		.deferIndexes = options->deferIndexes,

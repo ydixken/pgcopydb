@@ -45,6 +45,9 @@ typedef struct FKError FKError;
 #define FKEY_ACTION_NOT_VALID "not valid"
 #define FKEY_ACTION_NOT_CREATED "not created"
 
+/* the "action" value of the fkeys-unvalidated.json report for a refused skip */
+#define FKEY_ACTION_VALIDATED "validated"
+
 /* the operator reads log lines, not exit codes, so this prefix is a contract */
 #define FKEY_NOT_CREATED_PREFIX "Foreign key not created: "
 
@@ -69,7 +72,7 @@ static bool copydb_create_fkey_hook(void *ctx, ArchiveContentItem *item);
 static bool copydb_create_pending_fkey(CreateFKContext *context);
 static bool copydb_exec_fkey_script(PGconn *connection, const char *sql,
 									FKError *error);
-static char * copydb_fkey_not_valid_sql(const char *sql);
+static char * copydb_fkey_not_valid_sql(const char *sql, bool *alreadyNotValid);
 static void copydb_strip_client_lines(char *sql, int serverVersion);
 static bool copydb_fkey_state(PGconn *connection, const char *name,
 							  FKeyState *state);
@@ -79,6 +82,11 @@ static bool copydb_report_fkey_violation(const char *filename,
 										 FKError *error,
 										 bool notValid,
 										 FKError *notValidError);
+static bool copydb_report_fkey_unvalidated(const char *filename,
+										   int dumpId,
+										   const char *name,
+										   FKError *refusal);
+static bool copydb_report_fkey_line(const char *filename, JSON_Value *js);
 
 static bool copydb_write_own_publications(CopyDataSpec *specs,
 										  const char *snapshot);
@@ -672,7 +680,7 @@ copydb_target_finalize_schema(CopyDataSpec *specs)
 	}
 
 	/* with WAL workers, the foreign keys wait for endpos */
-	if (copydb_fk_violations_tolerated() &&
+	if (copydb_fkeys_need_own_pass(specs) &&
 		!(specs->follow && specs->walWorkers > 1) &&
 		!copydb_target_create_fkeys(specs, specs->restoreOptions))
 	{
@@ -1014,7 +1022,7 @@ copydb_write_restore_list(CopyDataSpec *specs, PostgresDumpSection section)
 		.specs = specs,
 		.outStream = out,
 		.separateFK = section == PG_DUMP_SECTION_POST_DATA &&
-					  copydb_fk_violations_tolerated()
+					  copydb_fkeys_need_own_pass(specs)
 	};
 
 	/* pg_dump puts publications in post-data */
@@ -1129,7 +1137,7 @@ copydb_target_restore_fkeys(CopyDataSpec *specs)
 
 	log_info("Creating the foreign keys, every WAL worker reached endpos");
 
-	if (copydb_fk_violations_tolerated())
+	if (copydb_fkeys_need_own_pass(specs))
 	{
 		if (!copydb_target_create_fkeys(specs, options))
 		{
@@ -1249,6 +1257,18 @@ copydb_fk_violations_tolerated(void)
 }
 
 
+/*
+ * copydb_fkeys_need_own_pass returns whether the foreign keys are created in a
+ * pass of their own, one at a time. The switch and the option answer for
+ * different things, a violation and a scan, and only this flow entangles them.
+ */
+bool
+copydb_fkeys_need_own_pass(CopyDataSpec *specs)
+{
+	return copydb_fk_violations_tolerated() || specs->skipFKValidation;
+}
+
+
 struct CreateFKContext
 {
 	CopyDataSpec *specs;
@@ -1258,11 +1278,14 @@ struct CreateFKContext
 	int fkDumpId;           /* the foreign key waiting for its comment */
 	int commentDumpId;      /* 0 when pg_dump wrote no comment for it */
 	char *fkName;           /* restoreListName of the foreign key */
+	bool skip;              /* create every foreign key NOT VALID */
 
 	int created;
 	int existing;
 	int notValid;
 	int notCreated;
+	int unvalidated;        /* created NOT VALID because skip mode asked for it */
+	int scanned;            /* NOT VALID refused, created with its scan */
 };
 
 
@@ -1300,22 +1323,30 @@ copydb_target_create_fkeys(CopyDataSpec *specs, RestoreOptions options)
 	 * Without a violation, one pg_restore pass with --jobs creates every
 	 * foreign key, as fast as before. When it fails, the foreign keys it made
 	 * stay, and the pass below creates the missing ones one at a time.
+	 *
+	 * Skip mode rewrites every statement, so it has nothing to gain from that
+	 * pass: pg_restore would create the foreign keys with their scan.
 	 */
-	if (pg_restore_db(&(specs->pgPaths),
-					  &(specs->connStrings),
-					  &(specs->filters),
-					  paths->dumpFilename,
-					  paths->fkListFilename,
-					  options))
+	bool skip = specs->skipFKValidation;
+
+	if (!skip)
 	{
-		return true;
+		if (pg_restore_db(&(specs->pgPaths),
+						  &(specs->connStrings),
+						  &(specs->filters),
+						  paths->dumpFilename,
+						  paths->fkListFilename,
+						  options))
+		{
+			return true;
+		}
+
+		log_warn("Failed to create all the foreign keys in one pg_restore pass, "
+				 "creating the missing ones one at a time");
+
+		/* the first pass dropped what was there, keep what it made */
+		options.dropIfExists = false;
 	}
-
-	log_warn("Failed to create all the foreign keys in one pg_restore pass, "
-			 "creating the missing ones one at a time");
-
-	/* the first pass dropped what was there, keep what it made */
-	options.dropIfExists = false;
 
 	PGSQL dst = { 0 };
 
@@ -1336,7 +1367,8 @@ copydb_target_create_fkeys(CopyDataSpec *specs, RestoreOptions options)
 	CreateFKContext context = {
 		.specs = specs,
 		.options = options,
-		.connection = connection
+		.connection = connection,
+		.skip = skip
 	};
 
 	bool success = archive_iter_toc(paths->fkListFilename,
@@ -1365,6 +1397,16 @@ copydb_target_create_fkeys(CopyDataSpec *specs, RestoreOptions options)
 				 context.notValid,
 				 context.notCreated,
 				 paths->fkViolationsFilename);
+	}
+
+	if (context.unvalidated > 0 || context.scanned > 0)
+	{
+		log_warn("Foreign keys created without validation: "
+				 "%d created NOT VALID, %d validated because PostgreSQL "
+				 "refuses NOT VALID, see \"%s\"",
+				 context.unvalidated,
+				 context.scanned,
+				 paths->fkUnvalidatedFilename);
 	}
 
 	return true;
@@ -1484,19 +1526,20 @@ copydb_create_pending_fkey(CreateFKContext *context)
 
 	(void) copydb_strip_client_lines(sql, PQserverVersion(context->connection));
 
-	char *notValidSQL = copydb_fkey_not_valid_sql(sql);
+	bool alreadyNotValid = false;
+	char *notValidSQL = copydb_fkey_not_valid_sql(sql, &alreadyNotValid);
 
 	/*
-	 * pg_dump writes NOT VALID for a key the source holds that way, so only a
-	 * key whose SQL asks for a valid one was left NOT VALID by an attempt that
-	 * died after creating it: creating it again would only return 42710.
+	 * A key the source holds NOT VALID, and every key in skip mode, is on the
+	 * target as it must be. One whose SQL asks for a valid key was left this
+	 * way by an attempt that died after creating it: 42710 is all it returns.
 	 */
 	if (state == FKEY_NOT_VALIDATED)
 	{
-		if (notValidSQL == NULL)
+		if (notValidSQL == NULL || context->skip)
 		{
 			++context->existing;
-			log_debug("Skipping foreign key %s, the source holds it NOT VALID",
+			log_debug("Skipping foreign key %s, the target holds it NOT VALID",
 					  name);
 			return true;
 		}
@@ -1518,6 +1561,86 @@ copydb_create_pending_fkey(CreateFKContext *context)
 											NULL);
 	}
 
+	FKError skipError = { 0 };
+	bool validatedAnyway = false;
+
+	/*
+	 * Skip mode creates the foreign key NOT VALID, which is instant: the rows
+	 * already on the target are left unchecked. A key that pg_dump itself
+	 * wrote NOT VALID needs no rewrite, the pass below creates it as it is.
+	 */
+	if (context->skip && !alreadyNotValid)
+	{
+		if (notValidSQL == NULL)
+		{
+			log_error("Failed to create foreign key %s without validation: "
+					  "no ADD CONSTRAINT in its SQL",
+					  name);
+			return false;
+		}
+
+		uint64_t start = time(NULL);
+
+		log_info("Creating foreign key %s NOT VALID", name);
+
+		if (copydb_exec_fkey_script(context->connection, notValidSQL, &skipError))
+		{
+			++context->created;
+			++context->unvalidated;
+			log_info("Created foreign key %s NOT VALID in %" PRIu64 "s",
+					 name,
+					 (uint64_t) time(NULL) - start);
+
+			return copydb_report_fkey_unvalidated(paths->fkUnvalidatedFilename,
+												  fkDumpId,
+												  name,
+												  NULL);
+		}
+
+		if (skipError.connectionLost)
+		{
+			log_error("Failed to create foreign key %s NOT VALID: %s",
+					  name,
+					  skipError.message);
+			return false;
+		}
+
+		/* without --clean, a rerun finds the foreign keys of the previous one */
+		if (streq(skipError.sqlstate, STR_ERRCODE_DUPLICATE_OBJECT))
+		{
+			++context->existing;
+			log_info("Skipping foreign key %s: %s", name, skipError.message);
+			return true;
+		}
+
+		if (!streq(skipError.sqlstate, STR_ERRCODE_WRONG_OBJECT_TYPE))
+		{
+			log_error("Failed to create foreign key %s NOT VALID: [%s] %s",
+					  name,
+					  skipError.sqlstate,
+					  skipError.message);
+
+			if (skipError.detail != NULL)
+			{
+				log_error("DETAIL: %s", skipError.detail);
+			}
+
+			return false;
+		}
+
+		/*
+		 * 42809, on a partitioned table before Postgres 18: Postgres refuses
+		 * NOT VALID there. Leaving the key out would give up a constraint
+		 * nobody asked to lose, so it is created with its scan instead.
+		 */
+		validatedAnyway = true;
+
+		log_warn("Cannot create foreign key %s NOT VALID: %s; "
+				 "creating it with its validation scan",
+				 name,
+				 skipError.message);
+	}
+
 	log_info("Creating foreign key %s", name);
 
 	uint64_t start = time(NULL);
@@ -1529,7 +1652,22 @@ copydb_create_pending_fkey(CreateFKContext *context)
 		log_info("Created foreign key %s in %" PRIu64 "s",
 				 name,
 				 (uint64_t) time(NULL) - start);
-		return true;
+
+		if (!validatedAnyway)
+		{
+			return true;
+		}
+
+		/*
+		 * Counted here and not where NOT VALID was refused: a violating row
+		 * fails the scan, and then the key belongs in the violation report.
+		 */
+		++context->scanned;
+
+		return copydb_report_fkey_unvalidated(paths->fkUnvalidatedFilename,
+											  fkDumpId,
+											  name,
+											  &skipError);
 	}
 
 	if (error.connectionLost)
@@ -1748,11 +1886,14 @@ copydb_exec_fkey_script(PGconn *connection, const char *sql, FKError *error)
 
 /*
  * copydb_fkey_not_valid_sql returns the SQL with NOT VALID at the end of its
- * ADD CONSTRAINT command, or NULL when it has none or has it already.
+ * ADD CONSTRAINT command, or NULL when it has none or has it already, which
+ * alreadyNotValid tells apart: skip mode needs that case to read as success.
  */
 static char *
-copydb_fkey_not_valid_sql(const char *sql)
+copydb_fkey_not_valid_sql(const char *sql, bool *alreadyNotValid)
 {
+	*alreadyNotValid = false;
+
 	const char *add = strstr(sql, "ADD CONSTRAINT ");
 
 	if (add == NULL)
@@ -1771,6 +1912,7 @@ copydb_fkey_not_valid_sql(const char *sql)
 
 	if (notValid != NULL && notValid < end)
 	{
+		*alreadyNotValid = true;
 		return NULL;
 	}
 
@@ -1829,6 +1971,47 @@ copydb_report_fkey_violation(const char *filename,
 		json_object_set_string(jsObj, "notValidError", notValidError->message);
 	}
 
+	return copydb_report_fkey_line(filename, js);
+}
+
+
+/*
+ * copydb_report_fkey_unvalidated appends the foreign key that skip mode
+ * created NOT VALID, or, when refusal says why NOT VALID was refused, the one
+ * it had to create with its validation scan.
+ */
+static bool
+copydb_report_fkey_unvalidated(const char *filename,
+							   int dumpId,
+							   const char *name,
+							   FKError *refusal)
+{
+	JSON_Value *js = json_value_init_object();
+	JSON_Object *jsObj = json_value_get_object(js);
+
+	json_object_set_number(jsObj, "dumpId", dumpId);
+	json_object_set_string(jsObj, "name", name);
+	json_object_set_string(jsObj, "action",
+						   refusal == NULL ? FKEY_ACTION_NOT_VALID :
+						   FKEY_ACTION_VALIDATED);
+
+	if (refusal != NULL)
+	{
+		json_object_set_string(jsObj, "sqlstate", refusal->sqlstate);
+		json_object_set_string(jsObj, "message", refusal->message);
+	}
+
+	return copydb_report_fkey_line(filename, js);
+}
+
+
+/*
+ * copydb_report_fkey_line appends the JSON object as one line of the report
+ * file and frees it.
+ */
+static bool
+copydb_report_fkey_line(const char *filename, JSON_Value *js)
+{
 	char *line = json_serialize_to_string(js);
 
 	FILE *out = fopen_with_umask(filename, "ab", FOPEN_FLAGS_A, 0644);

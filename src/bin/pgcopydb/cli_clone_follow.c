@@ -53,6 +53,7 @@
 	"  --skip-analyze                Skip running vacuumdb --analyze-only\n" \
 	"  --skip-db-properties          Skip copying ALTER DATABASE SET properties\n" \
 	"  --skip-split-by-ctid          Skip spliting tables by ctid\n" \
+	"  --skip-fk-validation          Create foreign keys NOT VALID, copied rows stay unchecked\n" \
 	"  --defer-indexes               Build indexes once all table data is copied\n" \
 	"  --requirements <filename>     List extensions requirements\n" \
 	"  --filters <filename>          Use the filters defined in <filename>\n" \

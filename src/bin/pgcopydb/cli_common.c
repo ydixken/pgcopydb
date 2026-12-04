@@ -1037,6 +1037,7 @@ cli_copy_db_getopts(int argc, char **argv)
 		{ "wal-workers", required_argument, NULL, 1007 },
 		{ "wal-high-traffic-tables", required_argument, NULL, 1008 },
 		{ "follow-mode", required_argument, NULL, 1009 },
+		{ "skip-fk-validation", no_argument, NULL, 1010 },
 		{ "host", required_argument, NULL, 1001 },
 		{ "port", required_argument, NULL, 1002 },
 		{ "version", no_argument, NULL, 'V' },
@@ -1478,6 +1479,13 @@ cli_copy_db_getopts(int argc, char **argv)
 					exit(EXIT_CODE_BAD_ARGS);
 				}
 				log_trace("--follow-mode %s", optarg);
+				break;
+			}
+
+			case 1010:      /* --skip-fk-validation */
+			{
+				options.skipFKValidation = true;
+				log_trace("--skip-fk-validation");
 				break;
 			}
 

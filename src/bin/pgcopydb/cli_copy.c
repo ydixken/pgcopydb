@@ -47,6 +47,7 @@ static CommandLine copy_db_command =
 		"  --no-comments         Do not output commands to restore comments\n"
 		"  --no-tablespaces      Do not output commands to select tablespaces\n"
 		"  --skip-large-objects  Skip copying large objects (blobs)\n"
+		"  --skip-fk-validation  Create foreign keys NOT VALID, copied rows stay unchecked\n"
 		"  --defer-indexes       Build indexes once all table data is copied\n"
 		"  --filters <filename>  Use the filters defined in <filename>\n"
 		"  --fail-fast           Abort early in case of error\n"

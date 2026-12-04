@@ -76,6 +76,7 @@ typedef struct CopyDBOptions
 	bool skipAnalyze;
 	bool skipDBproperties;
 	bool skipCtidSplit;
+	bool skipFKValidation;
 	bool noRolesPasswords;
 	bool replayNoOpUpdates;
 	bool failFast;
