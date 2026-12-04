@@ -136,6 +136,15 @@ The ``pgcopydb clone`` command implements the following steps:
       Fix the rows, then run ``ALTER TABLE ... VALIDATE CONSTRAINT`` or create
       the foreign key. See ``PGCOPYDB_FAIL_ON_FK_VIOLATION``.
 
+      Creating a foreign key scans the whole child table to validate the rows
+      that were just copied. The ``--skip-fk-validation`` option skips that
+      scan for every foreign key, which trades the check on those rows for
+      the time it takes. It also changes the shape of this step: the foreign
+      keys are created one at a time instead of in one pass, and one that
+      Postgres refuses to create ``NOT VALID`` is created with its scan
+      rather than left out, so none of them makes the command exit with code
+      122.
+
       A foreign key that is left out does not stop the run. The steps that
       follow all run, and the command then exits with code 122 and logs one
       error line per such foreign key, starting with
@@ -679,6 +688,62 @@ The following options are available to ``pgcopydb clone``:
   you may want to skip this splitting process if the CTID range scan is slow
   in the underlying system.
 
+--skip-fk-validation
+
+  Create every foreign key ``NOT VALID``, which skips the scan that validates
+  the rows already on the target. Each one of those scans reads a whole table,
+  so on a large migration this is the difference between minutes and hours.
+
+  The end state is this: the foreign key is on the target and Postgres enforces
+  it on every write that follows, and the rows that pgcopydb copied are never
+  checked against it. Run ``ALTER TABLE ... VALIDATE CONSTRAINT`` when you want
+  that check, at a time of your choosing. The foreign keys to validate are
+  listed in ``schema/fkeys-unvalidated.json`` of the work directory, one JSON
+  object per line, and the run logs one summary line that names the file.
+
+  ``pgcopydb compare schema`` does not look at foreign keys at all, so it will
+  not tell you that the target holds one that is not validated.
+
+  A later run of the same work directory without this option leaves those
+  foreign keys alone as long as its pass creates them without ``--clean``: it
+  reads ``schema/fkeys-unvalidated.json`` and keeps a foreign key that the
+  report names where it is, rather than calling intact rows a violation.
+  ``ALTER TABLE ... VALIDATE CONSTRAINT`` is then the way to validate them.
+  That provenance lives in the work directory, so a run that starts from an
+  empty one treats a ``NOT VALID`` foreign key it finds on the target as one it
+  did not make.
+
+  A pass that restores with ``--clean --if-exists`` is the exception. It drops
+  each foreign key and creates it as the dump has it, which validates it and
+  pays for the scan. The foreign key pass of the WAL workers does exactly that
+  when ``schema/fkeys.done`` is gone, so that it can repair a pass which
+  stopped halfway.
+
+  A resumed run carries this option only when you pass it again, as with every
+  other option: pgcopydb reads them from the command line and not from the work
+  directory. On the repair path above that is the difference between foreign
+  keys that stay ``NOT VALID`` and foreign keys that are validated again.
+
+  A foreign key that the source holds ``NOT ENFORCED`` is rewritten as well:
+  PostgreSQL 18 accepts ``NOT ENFORCED NOT VALID``.
+
+  Where Postgres refuses ``NOT VALID``, on a partitioned table before Postgres
+  18, the foreign key is created with its scan, which is slow but complete, and
+  reported with that reason. The run does not fail for it. Should that scan then
+  find a row that violates the foreign key, the key is a violation like any
+  other: it goes to ``schema/fkeys-violated.json`` and the rules of
+  ``PGCOPYDB_FAIL_ON_FK_VIOLATION`` apply.
+
+  Everywhere else this option hides a violation rather than reporting one. The
+  rows of the target are never read, so a foreign key that they violate is
+  created ``NOT VALID``, the run exits 0, and nothing names it. That is the
+  trade this option asks for, and it is why pgcopydb refuses to run with both
+  this option and ``PGCOPYDB_FAIL_ON_FK_VIOLATION=true``: the first declines
+  the check that the second one acts on, and serving one of them quietly would
+  leave you with a gate that cannot fire.
+
+  The command ``pgcopydb copy db`` takes this option too.
+
 --defer-indexes
 
   Build indexes and constraints, and run VACUUM ANALYZE, only once the data of every table has been copied, as steps 6 and 8 above describe.
@@ -903,8 +968,9 @@ The following options are available to ``pgcopydb clone``:
   The foreign keys stay off the target until every worker reached endpos, because the worker of a referenced table applies a TRUNCATE of that table without the tables of the other workers.
   The post-data step leaves the foreign keys and their comments out, and once every worker reached endpos a second ``pg_restore`` pass creates them, and keeps ``NOT VALID`` and ``NOT ENFORCED`` as on the source.
   It validates every foreign key that the rows of the target satisfy, and creates one they violate ``NOT VALID`` instead, as in step 10 above.
+  ``--skip-fk-validation`` changes that pass: it creates every foreign key ``NOT VALID``, whatever the rows of the target hold, and validates none.
   Exit 0 means that the foreign keys exist, and a command that stops before that, on a signal or an error, exits with an error and logs ``Foreign keys are pending``.
-  A foreign key that Postgres refuses to create ``NOT VALID`` is left out, and the command exits with code 122 after the steps that follow have run.
+  A foreign key that Postgres refuses to create ``NOT VALID`` is left out, and the command exits with code 122 after the steps that follow have run, unless ``--skip-fk-validation`` is in effect: that option has such a foreign key created with its scan instead.
   See :ref:`resuming_operations` for a rerun.
 
   A value above 1 requires a source running Postgres 13 or later, the pgoutput plugin, a publication that pgcopydb manages (no ``--publication``), no ``--all-databases``, ``--follow``, a slot name of at most 51 bytes and an origin of at most 59 bytes.
@@ -1070,6 +1136,10 @@ PGCOPYDB_FAIL_ON_FK_VIOLATION
    and reported in ``schema/fkeys-violated.json``. A foreign key that is
    left out makes the command exit with code 122 once its other steps are
    done.
+
+   Setting this variable to true and passing ``--skip-fk-validation`` is
+   refused: that option declines the check that this variable acts on, so
+   the gate it asks for could never fire.
 
 PGCOPYDB_SKIP_VACUUM
 

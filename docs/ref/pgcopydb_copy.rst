@@ -128,6 +128,8 @@ ends the same way ``pgcopydb clone`` does: a foreign key that Postgres
 refuses to create ``NOT VALID`` is left out, the command exits with code 122
 once its other work is done, and it logs an error line that starts with
 ``Foreign key not created:``. See :ref:`pgcopydb_clone` for the rest of it.
+It also takes ``--skip-fk-validation``, which creates every foreign key
+``NOT VALID`` and leaves none out, see that option in :ref:`pgcopydb_clone`.
 
 .. _pgcopydb_copy_table_data:
 

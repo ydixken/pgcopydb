@@ -229,6 +229,7 @@ A command that stops before that exits with an error and logs ``Foreign keys are
 Run it again with ``--resume``, and it creates the foreign keys once every worker reached endpos.
 The file ``schema/fkeys.done`` in the work directory records that they exist, so a rerun skips them.
 A command that stops while it creates them leaves no such file, and the next run drops the foreign keys it finds before it creates them all again.
+That rerun validates them, even when the run that created them had ``--skip-fk-validation``, unless the rerun passes that option too.
 
 Snapshot and catalogs (cache invalidation)
 ------------------------------------------

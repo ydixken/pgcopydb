@@ -1037,6 +1037,7 @@ cli_copy_db_getopts(int argc, char **argv)
 		{ "wal-workers", required_argument, NULL, 1007 },
 		{ "wal-high-traffic-tables", required_argument, NULL, 1008 },
 		{ "follow-mode", required_argument, NULL, 1009 },
+		{ "skip-fk-validation", no_argument, NULL, 1010 },
 		{ "host", required_argument, NULL, 1001 },
 		{ "port", required_argument, NULL, 1002 },
 		{ "version", no_argument, NULL, 'V' },
@@ -1481,6 +1482,13 @@ cli_copy_db_getopts(int argc, char **argv)
 				break;
 			}
 
+			case 1010:      /* --skip-fk-validation */
+			{
+				options.skipFKValidation = true;
+				log_trace("--skip-fk-validation");
+				break;
+			}
+
 			case 1001:      /* --host: follow coordinator TCP listen host */
 			{
 				strlcpy(options.host, optarg, sizeof(options.host));
@@ -1623,6 +1631,20 @@ cli_copy_db_getopts(int argc, char **argv)
 	{
 		log_fatal("Option --wal2json-numeric-as-string "
 				  "requires option --plugin=wal2json");
+		exit(EXIT_CODE_BAD_ARGS);
+	}
+
+	/*
+	 * The two contradict each other and no control flow can reconcile them: a
+	 * foreign key created NOT VALID never reads the rows that the other one
+	 * wants the run to fail over.
+	 */
+	if (options.skipFKValidation && !copydb_fk_violations_tolerated())
+	{
+		log_fatal("Option --skip-fk-validation cannot be used with %s=true: "
+				  "the first one declines the check that the second one "
+				  "acts on",
+				  PGCOPYDB_FAIL_ON_FK_VIOLATION);
 		exit(EXIT_CODE_BAD_ARGS);
 	}
 

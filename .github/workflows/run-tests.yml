@@ -125,6 +125,7 @@ jobs:
           - filtering
           - extensions
           - fk-violation
+          - fk-validation-skip
           - timescaledb
           - all-databases
           - three-databases
