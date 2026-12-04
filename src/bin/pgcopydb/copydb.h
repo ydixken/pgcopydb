@@ -531,6 +531,7 @@ bool copydb_write_schemas_restore_list(CopyDataSpec *specs);
 bool copydb_target_restore_fkeys(CopyDataSpec *specs);
 bool copydb_target_create_fkeys(CopyDataSpec *specs, RestoreOptions options);
 bool copydb_fk_violations_tolerated(void);
+bool copydb_fkeys_are_missing(CopyDataSpec *specs);
 
 /* sequences.c */
 bool copydb_copy_all_sequences(CopyDataSpec *specs, bool reset);

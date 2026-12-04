@@ -129,6 +129,8 @@ static bool start_follow_process(CopyDataSpec *copySpecs,
 
 static bool cli_clone_follow_wait_subprocess(const char *name, pid_t pid);
 
+static int cli_clone_exit_code(CopyDataSpec *copySpecs);
+
 
 /*
  * alldb_timing_agg_hook aggregates per-database timing rows into the global
@@ -558,7 +560,7 @@ cli_clone(int argc, char **argv)
 		}
 
 		cli_clone_all_databases_consolidated_summary(&copySpecs);
-		exit(EXIT_CODE_QUIT);
+		exit(cli_clone_exit_code(&copySpecs));
 	}
 
 	/*
@@ -568,7 +570,7 @@ cli_clone(int argc, char **argv)
 	if (copySpecs.follow)
 	{
 		(void) clone_and_follow(&copySpecs);
-		exit(EXIT_CODE_QUIT);
+		exit(cli_clone_exit_code(&copySpecs));
 	}
 
 	/*
@@ -610,6 +612,21 @@ cli_clone(int argc, char **argv)
 	{
 		exit(EXIT_CODE_INTERNAL_ERROR);
 	}
+
+	exit(cli_clone_exit_code(&copySpecs));
+}
+
+
+/*
+ * cli_clone_exit_code is what a clone that ran every step exits with. A
+ * foreign key that no pass created makes it non-zero: the copy stands, and the
+ * report file still names the key after a --resume skipped the pass.
+ */
+static int
+cli_clone_exit_code(CopyDataSpec *copySpecs)
+{
+	return copydb_fkeys_are_missing(copySpecs) ? EXIT_CODE_FATAL
+		   : EXIT_CODE_QUIT;
 }
 
 

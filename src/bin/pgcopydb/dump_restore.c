@@ -41,6 +41,21 @@ static bool copydb_restore_replica_identity(CopyDataSpec *specs);
 typedef struct CreateFKContext CreateFKContext;
 typedef struct FKError FKError;
 
+/* the "action" values of the fkeys-violated.json report */
+#define FKEY_ACTION_NOT_VALID "not valid"
+#define FKEY_ACTION_NOT_CREATED "not created"
+
+/* the operator reads log lines, not exit codes, so this prefix is a contract */
+#define FKEY_NOT_CREATED_PREFIX "Foreign key not created: "
+
+typedef struct FKMissingContext
+{
+	const char *filename;
+	bool missing;
+} FKMissingContext;
+
+static bool copydb_fkey_missing_hook(void *ctx, char *line);
+
 static bool copydb_write_fk_restore_list(CopyDataSpec *specs);
 static bool copydb_create_fkey_hook(void *ctx, ArchiveContentItem *item);
 static bool copydb_create_pending_fkey(CreateFKContext *context);
@@ -619,6 +634,10 @@ copydb_target_finalize_schema(CopyDataSpec *specs)
 	{
 		log_info("Skipping pg_restore for --section=post-data, "
 				 "done on a previous run");
+
+		/* this run never retries them, so it has to report them again */
+		(void) copydb_fkeys_are_missing(specs);
+
 		return true;
 	}
 
@@ -1343,6 +1362,9 @@ copydb_target_create_fkeys(CopyDataSpec *specs, RestoreOptions options)
 				 paths->fkViolationsFilename);
 	}
 
+	/* the run finishes its remaining steps, and then exits non-zero */
+	(void) copydb_fkeys_are_missing(specs);
+
 	return true;
 }
 
@@ -1742,7 +1764,9 @@ copydb_report_fkey_violation(const char *filename,
 		json_object_set_string(jsObj, "detail", error->detail);
 	}
 
-	json_object_set_string(jsObj, "action", notValid ? "not valid" : "not created");
+	json_object_set_string(jsObj, "action",
+						   notValid ? FKEY_ACTION_NOT_VALID :
+						   FKEY_ACTION_NOT_CREATED);
 
 	if (!notValid)
 	{
@@ -1775,6 +1799,78 @@ copydb_report_fkey_violation(const char *filename,
 	}
 
 	return success;
+}
+
+
+/*
+ * copydb_fkeys_are_missing logs one error line per foreign key that the report
+ * file holds as not created, and returns whether it found any. The report, and
+ * not a counter, is the state: a rerun skips the pass that wrote it.
+ */
+bool
+copydb_fkeys_are_missing(CopyDataSpec *specs)
+{
+	FKMissingContext context = {
+		.filename = specs->dumpPaths.fkViolationsFilename
+	};
+
+	if (!file_exists(context.filename))
+	{
+		return false;
+	}
+
+	if (!file_iter_lines(context.filename, &context, copydb_fkey_missing_hook))
+	{
+		/* a report we cannot read must not read as a run without violations */
+		log_error(FKEY_NOT_CREATED_PREFIX "cannot read the report \"%s\"",
+				  context.filename);
+		return true;
+	}
+
+	return context.missing;
+}
+
+
+/*
+ * copydb_fkey_missing_hook reads one JSON line of the report file and sets the
+ * context when the line holds a foreign key that no pass created.
+ */
+static bool
+copydb_fkey_missing_hook(void *ctx, char *line)
+{
+	FKMissingContext *context = (FKMissingContext *) ctx;
+
+	if (*line == '\0')
+	{
+		return true;
+	}
+
+	JSON_Value *js = json_parse_string(line);
+	JSON_Object *jsObj = json_value_get_object(js);
+	const char *action = json_object_get_string(jsObj, "action");
+
+	if (action == NULL)
+	{
+		log_error(FKEY_NOT_CREATED_PREFIX
+				  "cannot read a line of the report \"%s\": %s",
+				  context->filename,
+				  line);
+		context->missing = true;
+	}
+	else if (streq(action, FKEY_ACTION_NOT_CREATED))
+	{
+		const char *name = json_object_get_string(jsObj, "name");
+
+		log_error(FKEY_NOT_CREATED_PREFIX "%s, see \"%s\"; fix the rows it "
+				  "rejects, then create the foreign key by hand",
+				  name != NULL ? name : "",
+				  context->filename);
+		context->missing = true;
+	}
+
+	json_value_free(js);
+
+	return true;
 }
 
 
