@@ -448,6 +448,15 @@ copydb_prepare_dump_paths(CopyFilePaths *cfPaths, DumpPaths *dumpPaths)
 	sformat(dumpPaths->fkDoneFilename, MAXPGPATH, "%s/%s",
 			cfPaths->schemadir, "fkeys.done");
 
+	sformat(dumpPaths->fkOneListFilename, MAXPGPATH, "%s/%s",
+			cfPaths->schemadir, "fkey-one.list");
+
+	sformat(dumpPaths->fkOneScriptFilename, MAXPGPATH, "%s/%s",
+			cfPaths->schemadir, "fkey-one.sql");
+
+	sformat(dumpPaths->fkViolationsFilename, MAXPGPATH, "%s/%s",
+			cfPaths->schemadir, "fkeys-violated.json");
+
 	sformat(dumpPaths->ownPubsFilename, MAXPGPATH, "%s/%s",
 			cfPaths->schemadir, "own-publications.txt");
 

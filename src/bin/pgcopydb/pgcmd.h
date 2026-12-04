@@ -281,6 +281,12 @@ bool pg_restore_db(PostgresPaths *pgPaths,
 				   const char *listFilename,
 				   RestoreOptions options);
 
+bool pg_restore_script(PostgresPaths *pgPaths,
+					   const char *dumpFilename,
+					   const char *listFilename,
+					   const char *scriptFilename,
+					   RestoreOptions options);
+
 bool pg_restore_list(PostgresPaths *pgPaths,
 					 const char *restoreFilename,
 					 const char *listFilename);

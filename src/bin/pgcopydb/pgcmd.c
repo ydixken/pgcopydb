@@ -1079,6 +1079,91 @@ pg_restore_db(PostgresPaths *pgPaths,
 
 
 /*
+ * pg_restore_script runs pg_restore -f scriptFilename --use-list listFilename
+ * on the given custom format dump file: it writes the SQL of the listed
+ * entries to a file, with the same options as pg_restore_db, and runs nothing.
+ */
+bool
+pg_restore_script(PostgresPaths *pgPaths,
+				  const char *dumpFilename,
+				  const char *listFilename,
+				  const char *scriptFilename,
+				  RestoreOptions options)
+{
+	char *args[PG_CMD_MAX_ARG];
+	int argsIndex = 0;
+
+	args[argsIndex++] = (char *) pgPaths->pg_restore;
+	args[argsIndex++] = "-f";
+	args[argsIndex++] = (char *) scriptFilename;
+
+	const char *sectionOption = postgresRestoreSectionToString(options.section);
+	if (sectionOption == NULL)
+	{
+		/* errors have already been logged */
+		return false;
+	}
+
+	args[argsIndex++] = "--section";
+	args[argsIndex++] = (char *) sectionOption;
+
+	if (options.dropIfExists)
+	{
+		args[argsIndex++] = "--clean";
+		args[argsIndex++] = "--if-exists";
+	}
+
+	if (options.noOwner)
+	{
+		args[argsIndex++] = "--no-owner";
+	}
+
+	if (options.noComments)
+	{
+		args[argsIndex++] = "--no-comments";
+	}
+
+	if (options.noACL)
+	{
+		args[argsIndex++] = "--no-acl";
+	}
+
+	if (options.noTableSpaces)
+	{
+		args[argsIndex++] = "--no-tablespaces";
+	}
+
+	args[argsIndex++] = "--use-list";
+	args[argsIndex++] = (char *) listFilename;
+
+	args[argsIndex++] = (char *) dumpFilename;
+
+	args[argsIndex] = NULL;
+
+	Program program = { 0 };
+
+	(void) initialize_program(&program, args, false);
+	program.processBuffer = &processBufferCallback;
+
+	char command[BUFSIZE] = { 0 };
+	(void) snprintf_program_command_line(&program, command, BUFSIZE);
+
+	log_debug("%s", command);
+
+	(void) execute_subprogram(&program);
+
+	if (program.returnCode != 0)
+	{
+		log_error("Failed to run pg_restore: exit code %d", program.returnCode);
+
+		return false;
+	}
+
+	return true;
+}
+
+
+/*
  * pg_restore_list runs the command pg_restore -f listFilename --list on the
  * given custom format dump file.
  */

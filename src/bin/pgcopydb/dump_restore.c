@@ -16,8 +16,11 @@
 #include "catalog.h"
 #include "copydb.h"
 #include "env_utils.h"
+#include "file_utils.h"
 #include "lock_utils.h"
 #include "log.h"
+#include "parson.h"
+#include "parsing_utils.h"
 #include "pidfile.h"
 #include "schema.h"
 #include "signals.h"
@@ -34,6 +37,25 @@ static bool copydb_write_restore_list_hook(void *ctx,
 										   ArchiveContentItem *item);
 
 static bool copydb_restore_replica_identity(CopyDataSpec *specs);
+
+typedef struct CreateFKContext CreateFKContext;
+typedef struct FKError FKError;
+
+static bool copydb_write_fk_restore_list(CopyDataSpec *specs);
+static bool copydb_create_fkey_hook(void *ctx, ArchiveContentItem *item);
+static bool copydb_create_pending_fkey(CreateFKContext *context);
+static bool copydb_exec_fkey_script(PGconn *connection, const char *sql,
+									FKError *error);
+static char * copydb_fkey_not_valid_sql(const char *sql);
+static void copydb_strip_client_lines(char *sql, int serverVersion);
+static bool copydb_fkey_exists(PGconn *connection, const char *name,
+							   bool *exists);
+static bool copydb_report_fkey_violation(const char *filename,
+										 int dumpId,
+										 const char *name,
+										 FKError *error,
+										 bool notValid,
+										 FKError *notValidError);
 
 static bool copydb_write_own_publications(CopyDataSpec *specs,
 										  const char *snapshot);
@@ -625,6 +647,15 @@ copydb_target_finalize_schema(CopyDataSpec *specs)
 		return false;
 	}
 
+	/* with WAL workers, the foreign keys wait for endpos */
+	if (copydb_fk_violations_tolerated() &&
+		!(specs->follow && specs->walWorkers > 1) &&
+		!copydb_target_create_fkeys(specs, specs->restoreOptions))
+	{
+		/* errors have already been logged */
+		return false;
+	}
+
 	if (!copydb_restore_replica_identity(specs))
 	{
 		log_error("Failed to restore REPLICA IDENTITY USING INDEX, "
@@ -711,6 +742,7 @@ typedef struct RestoreListContext
 	FILE *outStream;
 	bool schemasOnly;   /* write only SCHEMA entries (first pass) */
 	bool fkOnly;        /* write only foreign keys, after endpos */
+	bool separateFK;    /* leave foreign keys out, created one at a time */
 	bool prevIsFK;      /* the previous entry is an FK CONSTRAINT */
 	CatalogObject *ownPublications; /* this run's follow made them on the source */
 	int ownPublicationCount;
@@ -956,7 +988,9 @@ copydb_write_restore_list(CopyDataSpec *specs, PostgresDumpSection section)
 
 	RestoreListContext context = {
 		.specs = specs,
-		.outStream = out
+		.outStream = out,
+		.separateFK = section == PG_DUMP_SECTION_POST_DATA &&
+					  copydb_fk_violations_tolerated()
 	};
 
 	/* pg_dump puts publications in post-data */
@@ -1064,6 +1098,54 @@ copydb_target_restore_fkeys(CopyDataSpec *specs)
 		return true;
 	}
 
+	RestoreOptions options = specs->restoreOptions;
+
+	options.dropIfExists = true;
+	options.section = PG_RESTORE_SECTION_POST_DATA;
+
+	log_info("Creating the foreign keys, every WAL worker reached endpos");
+
+	if (copydb_fk_violations_tolerated())
+	{
+		if (!copydb_target_create_fkeys(specs, options))
+		{
+			/* errors have already been logged */
+			return false;
+		}
+
+		return write_file("", 0, paths->fkDoneFilename);
+	}
+
+	if (!copydb_write_fk_restore_list(specs))
+	{
+		/* errors have already been logged */
+		return false;
+	}
+
+	if (!pg_restore_db(&(specs->pgPaths),
+					   &(specs->connStrings),
+					   &(specs->filters),
+					   paths->dumpFilename,
+					   paths->fkListFilename,
+					   options))
+	{
+		/* errors have already been logged */
+		return false;
+	}
+
+	return write_file("", 0, paths->fkDoneFilename);
+}
+
+
+/*
+ * copydb_write_fk_restore_list writes the pg_restore --use-list file of the
+ * foreign keys of post-data, and the comments pg_dump attaches to them.
+ */
+static bool
+copydb_write_fk_restore_list(CopyDataSpec *specs)
+{
+	DumpPaths *paths = &(specs->dumpPaths);
+
 	if (!file_exists(paths->dumpFilename))
 	{
 		log_fatal("Failed to create the foreign keys: "
@@ -1110,25 +1192,576 @@ copydb_target_restore_fkeys(CopyDataSpec *specs)
 		return false;
 	}
 
-	RestoreOptions options = specs->restoreOptions;
+	return true;
+}
 
-	options.dropIfExists = true;
-	options.section = PG_RESTORE_SECTION_POST_DATA;
 
-	log_info("Creating the foreign keys, every WAL worker reached endpos");
+/*
+ * copydb_fk_violations_tolerated returns false when PGCOPYDB_FAIL_ON_FK_VIOLATION
+ * is true: then post-data restores the foreign keys in its one transaction, as
+ * before, and a single violating row fails the restore.
+ */
+bool
+copydb_fk_violations_tolerated(void)
+{
+	char value[BUFSIZE] = { 0 };
+	bool fail = false;
 
-	if (!pg_restore_db(&(specs->pgPaths),
-					   &(specs->connStrings),
-					   &(specs->filters),
-					   paths->dumpFilename,
-					   paths->fkListFilename,
-					   options))
+	if (!env_exists(PGCOPYDB_FAIL_ON_FK_VIOLATION))
+	{
+		return true;
+	}
+
+	if (!get_env_copy(PGCOPYDB_FAIL_ON_FK_VIOLATION, value, sizeof(value)) ||
+		!parse_bool(value, &fail))
+	{
+		log_warn("Ignoring %s=\"%s\": not a boolean",
+				 PGCOPYDB_FAIL_ON_FK_VIOLATION,
+				 value);
+		return true;
+	}
+
+	return !fail;
+}
+
+
+struct CreateFKContext
+{
+	CopyDataSpec *specs;
+	RestoreOptions options;
+	PGconn *connection;
+
+	int fkDumpId;           /* the foreign key waiting for its comment */
+	int commentDumpId;      /* 0 when pg_dump wrote no comment for it */
+	char *fkName;           /* restoreListName of the foreign key */
+
+	int created;
+	int existing;
+	int notValid;
+	int notCreated;
+};
+
+
+struct FKError
+{
+	char sqlstate[SQLSTATE_LENGTH];
+	char *message;
+	char *detail;
+	bool connectionLost;
+};
+
+
+/*
+ * copydb_target_create_fkeys creates the foreign keys of post-data in one
+ * pg_restore pass with --jobs. When that pass fails, the foreign keys that it
+ * did not create are created one at a time, each with its comment in its own
+ * transaction. A foreign key that rows of the target violate is created NOT
+ * VALID instead: new rows are checked, and
+ * the violation is logged and written to the fkeys-violated.json file. Where
+ * NOT VALID is refused, as on a partitioned table before Postgres 18, the
+ * foreign key is reported and left out. Any other error fails, as before.
+ */
+bool
+copydb_target_create_fkeys(CopyDataSpec *specs, RestoreOptions options)
+{
+	DumpPaths *paths = &(specs->dumpPaths);
+
+	if (!copydb_write_fk_restore_list(specs))
 	{
 		/* errors have already been logged */
 		return false;
 	}
 
-	return write_file("", 0, paths->fkDoneFilename);
+	/*
+	 * Without a violation, one pg_restore pass with --jobs creates every
+	 * foreign key, as fast as before. When it fails, the foreign keys it made
+	 * stay, and the pass below creates the missing ones one at a time.
+	 */
+	if (pg_restore_db(&(specs->pgPaths),
+					  &(specs->connStrings),
+					  &(specs->filters),
+					  paths->dumpFilename,
+					  paths->fkListFilename,
+					  options))
+	{
+		return true;
+	}
+
+	log_warn("Failed to create all the foreign keys in one pg_restore pass, "
+			 "creating the missing ones one at a time");
+
+	/* the first pass dropped what was there, keep what it made */
+	options.dropIfExists = false;
+
+	PGSQL dst = { 0 };
+
+	if (!pgsql_init(&dst, specs->connStrings.target_pguri, PGSQL_CONN_TARGET))
+	{
+		/* errors have already been logged */
+		return false;
+	}
+
+	PGconn *connection = pgsql_open_connection(&dst);
+
+	if (connection == NULL)
+	{
+		/* errors have already been logged */
+		return false;
+	}
+
+	CreateFKContext context = {
+		.specs = specs,
+		.options = options,
+		.connection = connection
+	};
+
+	bool success = archive_iter_toc(paths->fkListFilename,
+									&context,
+									copydb_create_fkey_hook) &&
+				   copydb_create_pending_fkey(&context);
+
+	(void) pgsql_finish(&dst);
+	free(context.fkName);
+
+	if (!success)
+	{
+		log_error("Failed to create the foreign keys, see above for details");
+		return false;
+	}
+
+	log_info("Created %d foreign keys one at a time, %d already existed",
+			 context.created,
+			 context.existing);
+
+	if (context.notValid > 0 || context.notCreated > 0)
+	{
+		log_warn("Foreign keys violated by rows of the target: "
+				 "%d created NOT VALID, %d not created, see \"%s\"; "
+				 "fix those rows, then run ALTER TABLE ... VALIDATE CONSTRAINT",
+				 context.notValid,
+				 context.notCreated,
+				 paths->fkViolationsFilename);
+	}
+
+	return true;
+}
+
+
+/*
+ * copydb_create_fkey_hook groups each foreign key with the comment pg_dump
+ * writes right after it, and creates the previous one when the next begins.
+ */
+static bool
+copydb_create_fkey_hook(void *ctx, ArchiveContentItem *item)
+{
+	CreateFKContext *context = (CreateFKContext *) ctx;
+
+	if (item->desc == ARCHIVE_TAG_COMMENT && context->fkDumpId > 0 &&
+		context->commentDumpId == 0)
+	{
+		context->commentDumpId = item->dumpId;
+		return true;
+	}
+
+	if (!copydb_create_pending_fkey(context))
+	{
+		return false;
+	}
+
+	if (item->desc != ARCHIVE_TAG_FK_CONSTRAINT)
+	{
+		log_warn("Skipping dumpId %d in the foreign keys list: %s %s",
+				 item->dumpId,
+				 item->description,
+				 item->restoreListName != NULL ? item->restoreListName : "");
+		return true;
+	}
+
+	context->fkDumpId = item->dumpId;
+	context->commentDumpId = 0;
+	free(context->fkName);
+	context->fkName = strdup(item->restoreListName != NULL ?
+							 item->restoreListName : item->description);
+
+	if (context->fkName == NULL)
+	{
+		log_error(ALLOCATION_FAILED_ERROR);
+		return false;
+	}
+
+	return true;
+}
+
+
+/*
+ * copydb_create_pending_fkey creates the foreign key that the hook holds, if
+ * any: pg_restore writes its SQL, with the --clean drop when asked for, and we
+ * run that script in one transaction on the target.
+ */
+static bool
+copydb_create_pending_fkey(CreateFKContext *context)
+{
+	if (context->fkDumpId == 0)
+	{
+		return true;
+	}
+
+	DumpPaths *paths = &(context->specs->dumpPaths);
+	int fkDumpId = context->fkDumpId;
+	char *name = context->fkName;
+
+	context->fkDumpId = 0;
+
+	bool exists = false;
+
+	if (!copydb_fkey_exists(context->connection, name, &exists))
+	{
+		log_error("Failed to look up foreign key %s on the target", name);
+		return false;
+	}
+
+	if (exists)
+	{
+		++context->existing;
+		log_debug("Skipping foreign key %s, it exists on the target", name);
+		return true;
+	}
+
+	char list[BUFSIZE] = { 0 };
+
+	if (context->commentDumpId > 0)
+	{
+		sformat(list, sizeof(list), "%d;\n%d;\n", fkDumpId, context->commentDumpId);
+	}
+	else
+	{
+		sformat(list, sizeof(list), "%d;\n", fkDumpId);
+	}
+
+	if (!write_file(list, strlen(list), paths->fkOneListFilename) ||
+		!pg_restore_script(&(context->specs->pgPaths),
+						   paths->dumpFilename,
+						   paths->fkOneListFilename,
+						   paths->fkOneScriptFilename,
+						   context->options))
+	{
+		log_error("Failed to prepare the SQL of foreign key %s", name);
+		return false;
+	}
+
+	char *sql = NULL;
+	long size = 0L;
+
+	if (!read_file(paths->fkOneScriptFilename, &sql, &size))
+	{
+		/* errors have already been logged */
+		return false;
+	}
+
+	(void) copydb_strip_client_lines(sql, PQserverVersion(context->connection));
+
+	log_info("Creating foreign key %s", name);
+
+	uint64_t start = time(NULL);
+	FKError error = { 0 };
+
+	if (copydb_exec_fkey_script(context->connection, sql, &error))
+	{
+		++context->created;
+		log_info("Created foreign key %s in %" PRIu64 "s",
+				 name,
+				 (uint64_t) time(NULL) - start);
+		return true;
+	}
+
+	if (error.connectionLost)
+	{
+		log_error("Failed to create foreign key %s: %s", name, error.message);
+		return false;
+	}
+
+	/* without --clean, a rerun finds the foreign keys of the previous one */
+	if (streq(error.sqlstate, STR_ERRCODE_DUPLICATE_OBJECT))
+	{
+		++context->existing;
+		log_info("Skipping foreign key %s: %s", name, error.message);
+		return true;
+	}
+
+	if (!streq(error.sqlstate, STR_ERRCODE_FOREIGN_KEY_VIOLATION))
+	{
+		log_error("Failed to create foreign key %s: [%s] %s",
+				  name,
+				  error.sqlstate,
+				  error.message);
+
+		if (error.detail != NULL)
+		{
+			log_error("DETAIL: %s", error.detail);
+		}
+
+		return false;
+	}
+
+	log_warn("Foreign key %s is violated on the target: %s%s%s",
+			 name,
+			 error.message,
+			 error.detail != NULL ? " " : "",
+			 error.detail != NULL ? error.detail : "");
+
+	char *notValidSQL = copydb_fkey_not_valid_sql(sql);
+	FKError notValidError = { 0 };
+	bool notValid = false;
+
+	if (notValidSQL == NULL)
+	{
+		notValidError.message = "no ADD CONSTRAINT without NOT VALID in its SQL";
+	}
+	else
+	{
+		notValid = copydb_exec_fkey_script(context->connection,
+										   notValidSQL,
+										   &notValidError);
+
+		if (!notValid && notValidError.connectionLost)
+		{
+			log_error("Failed to create foreign key %s NOT VALID: %s",
+					  name,
+					  notValidError.message);
+			return false;
+		}
+	}
+
+	if (notValid)
+	{
+		++context->notValid;
+		log_warn("Created foreign key %s NOT VALID in %" PRIu64 "s: "
+				 "new rows are checked, the existing ones are not",
+				 name,
+				 (uint64_t) time(NULL) - start);
+	}
+	else
+	{
+		++context->notCreated;
+		log_warn("Foreign key %s is not created: NOT VALID failed too: %s",
+				 name,
+				 notValidError.message);
+	}
+
+	return copydb_report_fkey_violation(paths->fkViolationsFilename,
+										fkDumpId,
+										name,
+										&error,
+										notValid,
+										&notValidError);
+}
+
+
+/*
+ * copydb_fkey_exists sets exists when the target has a foreign key that the
+ * pg_restore list name "schema table constraint owner" designates.
+ */
+static bool
+copydb_fkey_exists(PGconn *connection, const char *name, bool *exists)
+{
+	const char *sql =
+		"select exists(select 1 "
+		"  from pg_catalog.pg_constraint c "
+		"  join pg_catalog.pg_class r on r.oid = c.conrelid "
+		"  join pg_catalog.pg_namespace n on n.oid = r.relnamespace "
+		" where c.contype = 'f' "
+		"   and $1 like replace(replace(replace("
+		"         n.nspname || ' ' || r.relname || ' ' || c.conname || ' ',"
+		"         '\\', '\\\\'), '%', '\\%'), '_', '\\_') || '%')";
+	const char *params[1] = { name };
+
+	PGresult *result = PQexecParams(connection, sql, 1, NULL, params,
+									NULL, NULL, 0);
+
+	if (PQresultStatus(result) != PGRES_TUPLES_OK)
+	{
+		log_error("%s", PQerrorMessage(connection));
+		PQclear(result);
+		return false;
+	}
+
+	*exists = streq(PQgetvalue(result, 0, 0), "t");
+	PQclear(result);
+
+	return true;
+}
+
+
+/*
+ * copydb_strip_client_lines blanks the lines of a pg_restore script that only
+ * psql or a recent server accept: the \\restrict and \\unrestrict psql
+ * meta-commands that pg_restore writes since its 2025 security releases, as we
+ * run the script on a libpq connection, and SET transaction_timeout, which a
+ * script of pg_restore 17 or later holds whatever the server version, and
+ * which a server before Postgres 17 does not know.
+ */
+static void
+copydb_strip_client_lines(char *sql, int serverVersion)
+{
+	for (char *line = sql; line != NULL && *line != '\0';)
+	{
+		char *next = strchr(line, '\n');
+
+		if (strncmp(line, "\\restrict ", 10) == 0 ||
+			strncmp(line, "\\unrestrict ", 12) == 0 ||
+			(serverVersion < 170000 &&
+			 strncmp(line, "SET transaction_timeout ", 24) == 0))
+		{
+			char *end = next != NULL ? next : line + strlen(line);
+
+			memset(line, ' ', end - line);
+		}
+
+		line = next != NULL ? next + 1 : NULL;
+	}
+}
+
+
+/*
+ * copydb_exec_fkey_script runs the SQL that pg_restore wrote for one foreign
+ * key. The simple query protocol runs its statements in one transaction.
+ */
+static bool
+copydb_exec_fkey_script(PGconn *connection, const char *sql, FKError *error)
+{
+	PGresult *result = PQexec(connection, sql);
+	ExecStatusType status = PQresultStatus(result);
+
+	if (status == PGRES_COMMAND_OK || status == PGRES_TUPLES_OK)
+	{
+		PQclear(result);
+		return true;
+	}
+
+	char *sqlstate = PQresultErrorField(result, PG_DIAG_SQLSTATE);
+	char *message = PQresultErrorField(result, PG_DIAG_MESSAGE_PRIMARY);
+	char *detail = PQresultErrorField(result, PG_DIAG_MESSAGE_DETAIL);
+
+	strlcpy(error->sqlstate, sqlstate != NULL ? sqlstate : "", SQLSTATE_LENGTH);
+	error->message = strdup(message != NULL ? message : PQerrorMessage(connection));
+	error->detail = detail != NULL ? strdup(detail) : NULL;
+	error->connectionLost =
+		PQstatus(connection) != CONNECTION_OK ||
+		strncmp(error->sqlstate, STR_ERRCODE_CLASS_CONNECTION_EXCEPTION, 2) == 0;
+
+	PQclear(result);
+
+	return false;
+}
+
+
+/*
+ * copydb_fkey_not_valid_sql returns the SQL with NOT VALID at the end of its
+ * ADD CONSTRAINT command, or NULL when it has none or has it already.
+ */
+static char *
+copydb_fkey_not_valid_sql(const char *sql)
+{
+	const char *add = strstr(sql, "ADD CONSTRAINT ");
+
+	if (add == NULL)
+	{
+		return NULL;
+	}
+
+	const char *end = strchr(add, ';');
+
+	if (end == NULL)
+	{
+		return NULL;
+	}
+
+	const char *notValid = strstr(add, " NOT VALID");
+
+	if (notValid != NULL && notValid < end)
+	{
+		return NULL;
+	}
+
+	PQExpBuffer buf = createPQExpBuffer();
+
+	appendBinaryPQExpBuffer(buf, sql, end - sql);
+	appendPQExpBufferStr(buf, " NOT VALID");
+	appendPQExpBufferStr(buf, end);
+
+	if (PQExpBufferBroken(buf))
+	{
+		log_error(ALLOCATION_FAILED_ERROR);
+		destroyPQExpBuffer(buf);
+		return NULL;
+	}
+
+	char *result = strdup(buf->data);
+
+	destroyPQExpBuffer(buf);
+
+	return result;
+}
+
+
+/*
+ * copydb_report_fkey_violation appends one JSON object per line to the file,
+ * so that a rerun adds to what the previous run found.
+ */
+static bool
+copydb_report_fkey_violation(const char *filename,
+							 int dumpId,
+							 const char *name,
+							 FKError *error,
+							 bool notValid,
+							 FKError *notValidError)
+{
+	JSON_Value *js = json_value_init_object();
+	JSON_Object *jsObj = json_value_get_object(js);
+
+	json_object_set_number(jsObj, "dumpId", dumpId);
+	json_object_set_string(jsObj, "name", name);
+	json_object_set_string(jsObj, "sqlstate", error->sqlstate);
+	json_object_set_string(jsObj, "message", error->message);
+
+	if (error->detail != NULL)
+	{
+		json_object_set_string(jsObj, "detail", error->detail);
+	}
+
+	json_object_set_string(jsObj, "action", notValid ? "not valid" : "not created");
+
+	if (!notValid)
+	{
+		json_object_set_string(jsObj, "notValidError", notValidError->message);
+	}
+
+	char *line = json_serialize_to_string(js);
+
+	FILE *out = fopen_with_umask(filename, "ab", FOPEN_FLAGS_A, 0644);
+
+	if (out == NULL)
+	{
+		/* errors have already been logged */
+		json_free_serialized_string(line);
+		json_value_free(js);
+		return false;
+	}
+
+	bool success = write_to_stream(out, line, strlen(line)) &&
+				   write_to_stream(out, "\n", 1);
+
+	success = fclose(out) == 0 && success;
+
+	json_free_serialized_string(line);
+	json_value_free(js);
+
+	if (!success)
+	{
+		log_error("Failed to write file \"%s\"", filename);
+	}
+
+	return success;
 }
 
 
@@ -1176,6 +1809,18 @@ copydb_write_restore_list_hook(void *ctx, ArchiveContentItem *item)
 
 		log_debug("Skipping foreign key dumpId %d until every WAL worker "
 				  "reached endpos: %s %s",
+				  item->dumpId,
+				  item->description,
+				  name);
+	}
+
+	/* one violated foreign key must not roll back the others */
+	if (!skip && isFK && context->separateFK)
+	{
+		skip = true;
+
+		log_debug("Skipping foreign key dumpId %d in post-data, "
+				  "it is created on its own: %s %s",
 				  item->dumpId,
 				  item->description,
 				  name);

@@ -124,6 +124,18 @@ The ``pgcopydb clone`` command implements the following steps:
       This step uses as many as ``--restore-jobs`` jobs for ``pg_restore`` to
       share the workload and restore the objects in parallel.
 
+      Foreign keys are then created in one more ``pg_restore`` pass, with
+      ``--restore-jobs`` jobs. When that pass fails, the missing foreign keys
+      are created one at a time. When rows of the target violate a foreign
+      key, which happens when the source holds orphan rows
+      under a constraint marked valid, pgcopydb logs a warning, creates the
+      foreign key ``NOT VALID`` and appends it to the
+      ``schema/fkeys-violated.json`` file of the work directory, one JSON
+      object per line. Where Postgres refuses ``NOT VALID``, on a partitioned
+      table before Postgres 18, the foreign key is reported and left out.
+      Fix the rows, then run ``ALTER TABLE ... VALIDATE CONSTRAINT`` or create
+      the foreign key. See ``PGCOPYDB_FAIL_ON_FK_VIOLATION``.
+
 .. _superuser:
 
 Postgres privileges, superuser, and dump and restore
@@ -1031,6 +1043,15 @@ PGCOPYDB_FAIL_FAST
 
    When ``--fail-fast`` is ommitted from the command line then this
    environment variable is used.
+
+PGCOPYDB_FAIL_ON_FK_VIOLATION
+
+   When true (or *yes*, or *on*, or 1, same input as a Postgres boolean)
+   then a foreign key that rows of the target violate fails the post-data
+   restore, as in previous releases, and the foreign keys are restored in
+   one ``pg_restore`` pass. The default is false: such a foreign key is
+   created ``NOT VALID``, or left out where Postgres refuses ``NOT VALID``,
+   and reported in ``schema/fkeys-violated.json``.
 
 PGCOPYDB_SKIP_VACUUM
 

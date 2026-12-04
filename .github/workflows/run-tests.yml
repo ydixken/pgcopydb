@@ -119,6 +119,7 @@ jobs:
           - blobs
           - filtering
           - extensions
+          - fk-violation
           - timescaledb
           - all-databases
           - three-databases

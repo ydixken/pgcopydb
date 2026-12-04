@@ -68,6 +68,9 @@ typedef struct DumpPaths
 
 	char fkListFilename[MAXPGPATH];  /* foreign keys only, after endpos */
 	char fkDoneFilename[MAXPGPATH];  /* foreign keys have been created */
+	char fkOneListFilename[MAXPGPATH];   /* one foreign key at a time */
+	char fkOneScriptFilename[MAXPGPATH]; /* the SQL of that foreign key */
+	char fkViolationsFilename[MAXPGPATH]; /* JSON lines, violated foreign keys */
 	char ownPubsFilename[MAXPGPATH]; /* publications follow made, at the snapshot */
 } DumpPaths;
 
