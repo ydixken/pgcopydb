@@ -114,6 +114,7 @@ jobs:
           - filtering
           - partitioned-target
           - fk-violation
+          - fk-validation-skip
           - extensions
           - timescaledb
           - all-databases

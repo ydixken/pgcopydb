@@ -1,0 +1,212 @@
+#! /bin/bash
+
+set -x
+set -euo pipefail
+
+# --skip-fk-validation creates every foreign key NOT VALID, which skips the
+# scan of the rows that were just copied: the constraint is on the target and
+# enforces new writes, the rows already there stay unchecked. Where
+# Postgres refuses NOT VALID, on a partitioned table before 18, the foreign key
+# is created with its scan and reported. No row violates anything here, so both
+# directions exit 0 and nothing may reach the violation report.
+
+SRC=${PGCOPYDB_SOURCE_PGURI}
+TGT=${PGCOPYDB_TARGET_PGURI}
+
+sql() { psql -X -q -At -v ON_ERROR_STOP=1 -d "$@"; }
+check() { echo "${1}: want [${2}] got [${3}]"; test "${2}" = "${3}"; }
+
+# logged pattern file: yes when the log matches pattern
+logged() { grep -qE "$1" "$2" && echo yes || echo no; }
+
+# exists path: yes when the file is there
+exists() { test -f "$1" && echo yes || echo no; }
+
+# fkey name table: convalidated of one foreign key, or missing. A partitioned
+# table carries the same conname on every partition, hence the conrelid.
+fkey() {
+    sql "${TGT}" -c "select coalesce((select convalidated::text from pg_constraint
+                       where contype = 'f' and conname = '$1'
+                         and conrelid = '$2'::regclass), 'missing')"
+}
+
+# fkeys: every foreign key of the target with its convalidated flag. The counts
+# in the log cannot tell a key this run created from one it found already there,
+# so the catalog of the target is the only honest answer.
+fkeys() {
+    sql "${TGT}" -c "select string_agg(conrelid::regclass || ' ' || conname ||
+                                       '=' || convalidated, ' '
+                                       order by conrelid::regclass::text, conname)
+                       from pg_constraint where contype = 'f'"
+}
+
+# counts uri: one row per table of the fks schema, to compare source to target
+counts() {
+    sql "$1" -c "select string_agg(t || '=' || n, ' ' order by t) from (
+                   select 'parent' t, count(*) n from fks.parent
+                   union all select 'child', count(*) from fks.child
+                   union all select 'ok', count(*) from fks.ok
+                   union all select 'nv', count(*) from fks.nv
+                   union all select 'pt', count(*) from fks.pt) x"
+}
+
+pgcopydb ping
+
+sql "${SRC}" -1 -f /usr/src/pgcopydb/source.sql
+
+# Postgres 18 creates a NOT VALID foreign key on a partitioned table, 13 to 17
+# refuse it with 42809, and the foreign key is created with its scan instead
+if [ "$(sql "${TGT}" -c 'show server_version_num')" -ge 180000 ]; then
+    want_pt=false action_pt='not valid' want_unvalidated=3 want_scanned=0
+else
+    want_pt=true action_pt='validated' want_unvalidated=2 want_scanned=1
+fi
+
+# nv_parent_fk is NOT VALID in both directions: the source holds it that way
+skipped="fks.child child_parent_fk=false fks.nv nv_parent_fk=false"
+skipped="${skipped} fks.ok ok_pid_fkey=false"
+skipped="${skipped} fks.pt pt_parent_fk=${want_pt} fks.pt_1 pt_parent_fk=${want_pt}"
+
+validated="fks.child child_parent_fk=true fks.nv nv_parent_fk=false"
+validated="${validated} fks.ok ok_pid_fkey=true"
+validated="${validated} fks.pt pt_parent_fk=true fks.pt_1 pt_parent_fk=true"
+
+#
+# with the flag: every foreign key the source holds valid arrives NOT VALID
+#
+dir=/tmp/fk-skip
+log=/tmp/fk-skip.log
+report="${dir}/schema/fkeys-unvalidated.json"
+rc=0
+pgcopydb clone --dir "${dir}" --drop-if-exists --no-owner --skip-fk-validation \
+    > "${log}" 2>&1 || rc=$?
+cat "${log}"
+check 'clone exit code' 0 "${rc}"
+check 'the foreign keys of the target' "${skipped}" "$(fkeys)"
+check 'the data arrived' "$(counts "${SRC}")" "$(counts "${TGT}")"
+check 'the comment of a foreign key created NOT VALID' 'a child needs a parent' \
+      "$(sql "${TGT}" -c "select obj_description(oid, 'pg_constraint')
+                            from pg_constraint where conname = 'child_parent_fk'")"
+
+cat "${report}"
+check 'reported foreign keys' 3 "$(wc -l < "${report}")"
+check 'action on fks.child' 'not valid' \
+      "$(grep child_parent_fk "${report}" | jq -r .action)"
+check 'action on fks.ok' 'not valid' \
+      "$(grep ok_pid_fkey "${report}" | jq -r .action)"
+check 'action on fks.pt' "${action_pt}" \
+      "$(grep pt_parent_fk "${report}" | jq -r .action)"
+check 'the foreign key the source holds NOT VALID is not reported' 0 \
+      "$(grep -c nv_parent_fk "${report}" || true)"
+if [ "${action_pt}" = validated ]; then
+    check 'the refused skip names its SQLSTATE' 42809 \
+          "$(grep pt_parent_fk "${report}" | jq -r .sqlstate)"
+fi
+
+# the consuming operator classifies log lines, so this line is a contract: two
+# counts and the path last, and never the line about violated rows, which would
+# report a data defect that this source does not have
+check 'the summary line counts what the mode did' yes \
+      "$(logged "Foreign keys created without validation: ${want_unvalidated} created NOT VALID, ${want_scanned} validated because PostgreSQL refuses NOT VALID, see \"${report}\"" "${log}")"
+check 'no violation is reported' 0 \
+      "$(grep -c 'Foreign keys violated by rows of the target' "${log}" || true)"
+check 'the violation report is not written' no \
+      "$(exists "${dir}/schema/fkeys-violated.json")"
+
+#
+# a resume over a target that already holds those foreign keys NOT VALID: the
+# lookup finds them, so the pass creates nothing and reports nothing again
+#
+sqlite3 -init /dev/null -batch "${dir}/schema/source.db" \
+        "update timings set done_time_epoch = null where label = 'Finalize Schema'"
+
+log2=/tmp/fk-skip-again.log
+rc=0
+pgcopydb clone --dir "${dir}" --resume --not-consistent --no-owner \
+         --skip-fk-validation > "${log2}" 2>&1 || rc=$?
+cat "${log2}"
+check 'resume exit code' 0 "${rc}"
+check 'the foreign keys after the resume' "${skipped}" "$(fkeys)"
+check 'the resume reports nothing again' 3 "$(wc -l < "${report}")"
+check 'the resume logs no summary line' 0 \
+      "$(grep -c 'Foreign keys created without validation' "${log2}" || true)"
+
+#
+# without the flag: the same foreign keys arrive validated
+#
+dir2=/tmp/fk-skip-off
+log3=/tmp/fk-skip-off.log
+rc=0
+pgcopydb clone --dir "${dir2}" --drop-if-exists --no-owner > "${log3}" 2>&1 || rc=$?
+cat "${log3}"
+check 'the default exit code' 0 "${rc}"
+check 'the foreign keys without the flag' "${validated}" "$(fkeys)"
+check 'the default writes no report' no \
+      "$(exists "${dir2}/schema/fkeys-unvalidated.json")"
+check 'the default logs no summary line' 0 \
+      "$(grep -c 'Foreign keys created without validation' "${log3}" || true)"
+
+#
+# the switch and the option answer for different things:
+# PGCOPYDB_FAIL_ON_FK_VIOLATION keeps a violation fatal, and must not turn the
+# skip into a no-op
+#
+dir3=/tmp/fk-skip-and-fail
+log4=/tmp/fk-skip-and-fail.log
+rc=0
+PGCOPYDB_FAIL_ON_FK_VIOLATION=true \
+    pgcopydb clone --dir "${dir3}" --drop-if-exists --no-owner \
+    --skip-fk-validation > "${log4}" 2>&1 || rc=$?
+cat "${log4}"
+check 'exit code with the switch set too' 0 "${rc}"
+check 'the foreign keys with the switch set too' "${skipped}" "$(fkeys)"
+
+#
+# where the two mechanisms meet: a partitioned table whose rows violate the
+# foreign key, before Postgres 18. NOT VALID is refused, the scan then finds
+# the orphan, and the key ends in the violation report and in exit 122, not in
+# ours. Our report means "we saved the check", the other one means "the data is
+# broken", and a key that lands in both camps belongs in the second.
+# Postgres 18 takes NOT VALID and never looks at the rows, so nothing is
+# violated there and the run exits 0.
+#
+sql "${SRC}" -c 'set session_replication_role = replica;
+                 insert into fks.pt values (5000, 888888)' > /dev/null
+
+if [ "${want_pt}" = true ]; then
+    want_rc5=122 want_pt5=missing want_unvalidated5=2
+else
+    want_rc5=0 want_pt5=false want_unvalidated5=3
+fi
+
+dir4=/tmp/fk-skip-violated
+log5=/tmp/fk-skip-violated.log
+report4="${dir4}/schema/fkeys-unvalidated.json"
+violated4="${dir4}/schema/fkeys-violated.json"
+rc=0
+pgcopydb clone --dir "${dir4}" --drop-if-exists --no-owner --skip-fk-validation \
+    > "${log5}" 2>&1 || rc=$?
+cat "${log5}"
+check 'exit code with a violated partitioned table' "${want_rc5}" "${rc}"
+check 'the violated foreign key of the partitioned table' "${want_pt5}" \
+      "$(fkey pt_parent_fk fks.pt)"
+check 'the other foreign keys are still skipped' false \
+      "$(fkey child_parent_fk fks.child)"
+check 'our report holds only what we skipped' "${want_unvalidated5}" \
+      "$(wc -l < "${report4}")"
+
+if [ "${want_rc5}" -ne 0 ]; then
+    cat "${violated4}"
+    check 'the violation is reported as a violation' 'not created' \
+          "$(grep pt_parent_fk "${violated4}" | jq -r .action)"
+    check 'the violated foreign key is not in our report' 0 \
+          "$(grep -c pt_parent_fk "${report4}" || true)"
+    check 'the error line names the foreign key left out' yes \
+          "$(logged 'Foreign key not created: .*pt_parent_fk' "${log5}")"
+    check 'our summary line counts no refused skip' yes \
+          "$(logged "Foreign keys created without validation: 2 created NOT VALID, 0 validated because PostgreSQL refuses NOT VALID, see \"${report4}\"" "${log5}")"
+else
+    check 'nothing is violated when NOT VALID is taken' no "$(exists "${violated4}")"
+fi
+
+echo "OK"

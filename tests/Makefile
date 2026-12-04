@@ -6,7 +6,7 @@ export PGVERSION
 BUILD_ARGS = --build-arg PGVERSION=$(PGVERSION)
 
 all: pagila pagila-multi-steps blobs unit filtering extensions \
-	 partitioned-target fk-violation all-databases \
+	 partitioned-target fk-violation fk-validation-skip all-databases \
 	 cdc-wal2json cdc-test-decoding cdc-endpos-mid-txn cdc-low-level \
 	 cdc-replica-identity-index cdc-replica-identity-full \
 	 cdc-partitioned-target cdc-matview \
@@ -64,6 +64,9 @@ partitioned-target: build
 	$(MAKE) -C $@
 
 fk-violation: build
+	$(MAKE) -C $@
+
+fk-validation-skip: build
 	$(MAKE) -C $@
 
 extensions: build
@@ -359,6 +362,7 @@ clean-images:
 
 .PHONY: all build build-pagila build-multi force-build clean-images
 .PHONY: pagila pagila-multi-steps blobs unit filtering partitioned-target fk-violation extensions
+.PHONY: fk-validation-skip
 .PHONY: all-databases three-databases
 .PHONY: cdc-wal2json cdc-test-decoding cdc-endpos-mid-txn cdc-low-level cdc-replica-identity-index cdc-partitioned-target
 .PHONY: cdc-replica-identity-full
