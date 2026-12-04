@@ -136,6 +136,13 @@ The ``pgcopydb clone`` command implements the following steps:
       Fix the rows, then run ``ALTER TABLE ... VALIDATE CONSTRAINT`` or create
       the foreign key. See ``PGCOPYDB_FAIL_ON_FK_VIOLATION``.
 
+      A foreign key that is left out does not stop the run. The steps that
+      follow all run, and the command then exits with code 122 and logs one
+      error line per such foreign key, starting with
+      ``Foreign key not created:``. The report file, and not a counter, holds
+      that state, so a ``--resume`` that skips this step logs the same lines
+      and exits the same way. It does not try those foreign keys again.
+
 .. _superuser:
 
 Postgres privileges, superuser, and dump and restore
@@ -887,8 +894,10 @@ The following options are available to ``pgcopydb clone``:
   ``pgcopydb stream cleanup`` drops the slots, publications and origins of every worker.
 
   The foreign keys stay off the target until every worker reached endpos, because the worker of a referenced table applies a TRUNCATE of that table without the tables of the other workers.
-  The post-data step leaves the foreign keys and their comments out, and once every worker reached endpos a second ``pg_restore`` pass creates and validates them, and keeps ``NOT VALID`` and ``NOT ENFORCED`` as on the source.
+  The post-data step leaves the foreign keys and their comments out, and once every worker reached endpos a second ``pg_restore`` pass creates them, and keeps ``NOT VALID`` and ``NOT ENFORCED`` as on the source.
+  It validates every foreign key that the rows of the target satisfy, and creates one they violate ``NOT VALID`` instead, as in step 10 above.
   Exit 0 means that the foreign keys exist, and a command that stops before that, on a signal or an error, exits with an error and logs ``Foreign keys are pending``.
+  A foreign key that Postgres refuses to create ``NOT VALID`` is left out, and the command exits with code 122 after the steps that follow have run.
   See :ref:`resuming_operations` for a rerun.
 
   A value above 1 requires a source running Postgres 13 or later, the pgoutput plugin, a publication that pgcopydb manages (no ``--publication``), no ``--all-databases``, ``--follow``, a slot name of at most 51 bytes and an origin of at most 59 bytes.
@@ -1051,7 +1060,9 @@ PGCOPYDB_FAIL_ON_FK_VIOLATION
    restore, as in previous releases, and the foreign keys are restored in
    one ``pg_restore`` pass. The default is false: such a foreign key is
    created ``NOT VALID``, or left out where Postgres refuses ``NOT VALID``,
-   and reported in ``schema/fkeys-violated.json``.
+   and reported in ``schema/fkeys-violated.json``. A foreign key that is
+   left out makes the command exit with code 122 once its other steps are
+   done.
 
 PGCOPYDB_SKIP_VACUUM
 
