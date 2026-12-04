@@ -1523,11 +1523,24 @@ copydb_create_pending_fkey(CreateFKContext *context)
 										   notValidSQL,
 										   &notValidError);
 
-		if (!notValid && notValidError.connectionLost)
+		/*
+		 * The first attempt fails the run for every SQLSTATE but 23503, and a
+		 * deadlock or a full disk reaches the second one just as well. Only
+		 * 42809, the refusal of NOT VALID itself, leaves the foreign key out.
+		 */
+		if (!notValid &&
+			!streq(notValidError.sqlstate, STR_ERRCODE_WRONG_OBJECT_TYPE))
 		{
-			log_error("Failed to create foreign key %s NOT VALID: %s",
+			log_error("Failed to create foreign key %s NOT VALID: [%s] %s",
 					  name,
+					  notValidError.sqlstate,
 					  notValidError.message);
+
+			if (notValidError.detail != NULL)
+			{
+				log_error("DETAIL: %s", notValidError.detail);
+			}
+
 			return false;
 		}
 	}
