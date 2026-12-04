@@ -184,12 +184,20 @@ fi
 createdb -h source -U postgres fkv2
 sql "${SRC%/*}/fkv2" -1 -f /usr/src/pgcopydb/source.sql > /dev/null
 
-adir=/tmp/fk-violation-alldb
+# --all-databases creates the target databases itself and cannot drop the one
+# it is connected to, so the target starts from nothing instead of
+# --drop-if-exists. alldb <dir> <log> leaves the exit status in rc.
+alldb() {
+    sql "${TGT}" -c 'drop schema if exists fkv cascade' > /dev/null
+    dropdb -h target -U postgres --if-exists fkv2
+    rc=0
+    pgcopydb clone --all-databases --dir "$1" --no-owner --skip-collations \
+             > "$2" 2>&1 || rc=$?
+    cat "$2"
+}
+
 log7=/tmp/fk-violation-alldb.log
-rc=0
-pgcopydb clone --all-databases --dir "${adir}" --drop-if-exists --no-owner \
-         --skip-collations > "${log7}" 2>&1 || rc=$?
-cat "${log7}"
+alldb /tmp/fk-violation-alldb "${log7}"
 check 'all-databases exit code' "${want_rc}" "${rc}"
 if [ "${want_rc}" -ne 0 ]; then
     check 'all-databases names the report of the database that holds it' yes \
@@ -204,12 +212,8 @@ for d in postgres fkv2; do
         -c 'delete from fkv.sp where qid not in (select id from fkv.parent)' > /dev/null
 done
 
-bdir=/tmp/fk-violation-alldb-clean
 log8=/tmp/fk-violation-alldb-clean.log
-rc=0
-pgcopydb clone --all-databases --dir "${bdir}" --drop-if-exists --no-owner \
-         --skip-collations > "${log8}" 2>&1 || rc=$?
-cat "${log8}"
+alldb /tmp/fk-violation-alldb-clean "${log8}"
 check 'all-databases with no violation exits 0' 0 "${rc}"
 check 'all-databases with no violation reports nothing' 0 \
       "$(grep -c 'Foreign key not created: ' "${log8}" || true)"
