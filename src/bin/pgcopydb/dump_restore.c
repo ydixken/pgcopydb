@@ -54,6 +54,13 @@ typedef struct FKMissingContext
 	bool missing;
 } FKMissingContext;
 
+typedef enum
+{
+	FKEY_MISSING = 0,
+	FKEY_VALIDATED,
+	FKEY_NOT_VALIDATED
+} FKeyState;
+
 static bool copydb_fkey_missing_hook(void *ctx, char *line);
 
 static bool copydb_write_fk_restore_list(CopyDataSpec *specs);
@@ -63,8 +70,8 @@ static bool copydb_exec_fkey_script(PGconn *connection, const char *sql,
 									FKError *error);
 static char * copydb_fkey_not_valid_sql(const char *sql);
 static void copydb_strip_client_lines(char *sql, int serverVersion);
-static bool copydb_fkey_exists(PGconn *connection, const char *name,
-							   bool *exists);
+static bool copydb_fkey_state(PGconn *connection, const char *name,
+							  FKeyState *state);
 static bool copydb_report_fkey_violation(const char *filename,
 										 int dumpId,
 										 const char *name,
@@ -1434,15 +1441,15 @@ copydb_create_pending_fkey(CreateFKContext *context)
 
 	context->fkDumpId = 0;
 
-	bool exists = false;
+	FKeyState state = FKEY_MISSING;
 
-	if (!copydb_fkey_exists(context->connection, name, &exists))
+	if (!copydb_fkey_state(context->connection, name, &state))
 	{
-		log_error("Failed to look up foreign key %s on the target", name);
+		/* errors have already been logged */
 		return false;
 	}
 
-	if (exists)
+	if (state == FKEY_VALIDATED)
 	{
 		++context->existing;
 		log_debug("Skipping foreign key %s, it exists on the target", name);
@@ -1481,6 +1488,40 @@ copydb_create_pending_fkey(CreateFKContext *context)
 	}
 
 	(void) copydb_strip_client_lines(sql, PQserverVersion(context->connection));
+
+	char *notValidSQL = copydb_fkey_not_valid_sql(sql);
+
+	/*
+	 * pg_dump writes NOT VALID for a key the source holds that way, so only a
+	 * key whose SQL asks for a valid one was left NOT VALID by an attempt that
+	 * died after creating it: creating it again would only return 42710.
+	 */
+	if (state == FKEY_NOT_VALIDATED)
+	{
+		if (notValidSQL == NULL)
+		{
+			++context->existing;
+			log_debug("Skipping foreign key %s, the source holds it NOT VALID",
+					  name);
+			return true;
+		}
+
+		++context->notValid;
+		log_warn("Foreign key %s is on the target NOT VALID, from a previous "
+				 "attempt: new rows are checked, the existing ones are not",
+				 name);
+
+		FKError found = { 0 };
+
+		found.message = "a previous attempt created it NOT VALID";
+
+		return copydb_report_fkey_violation(paths->fkViolationsFilename,
+											fkDumpId,
+											name,
+											&found,
+											true,
+											NULL);
+	}
 
 	log_info("Creating foreign key %s", name);
 
@@ -1531,7 +1572,6 @@ copydb_create_pending_fkey(CreateFKContext *context)
 			 error.detail != NULL ? " " : "",
 			 error.detail != NULL ? error.detail : "");
 
-	char *notValidSQL = copydb_fkey_not_valid_sql(sql);
 	FKError notValidError = { 0 };
 	bool notValid = false;
 
@@ -1593,21 +1633,30 @@ copydb_create_pending_fkey(CreateFKContext *context)
 
 
 /*
- * copydb_fkey_exists sets exists when the target has a foreign key that the
- * pg_restore list name "schema table constraint owner" designates.
+ * copydb_fkey_state reports whether the target has the foreign key that the
+ * pg_restore list name "schema table constraint owner" designates, and whether
+ * it validated it: a NOT VALID one enforces nothing on the rows already there.
  */
 static bool
-copydb_fkey_exists(PGconn *connection, const char *name, bool *exists)
+copydb_fkey_state(PGconn *connection, const char *name, FKeyState *state)
 {
+	/*
+	 * The prefix match alone answers for the constraint "fk" when asked about
+	 * "fk one" on the same table, and skips a key it never created. What
+	 * follows the prefix is the owner, so a remainder with a space is no match.
+	 */
 	const char *sql =
-		"select exists(select 1 "
-		"  from pg_catalog.pg_constraint c "
-		"  join pg_catalog.pg_class r on r.oid = c.conrelid "
-		"  join pg_catalog.pg_namespace n on n.oid = r.relnamespace "
-		" where c.contype = 'f' "
-		"   and $1 like replace(replace(replace("
-		"         n.nspname || ' ' || r.relname || ' ' || c.conname || ' ',"
-		"         '\\', '\\\\'), '%', '\\%'), '_', '\\_') || '%')";
+		"select bool_or(convalidated) "
+		"  from (select c.convalidated, "
+		"               n.nspname || ' ' || r.relname || ' ' || "
+		"               c.conname || ' ' as prefix "
+		"          from pg_catalog.pg_constraint c "
+		"          join pg_catalog.pg_class r on r.oid = c.conrelid "
+		"          join pg_catalog.pg_namespace n on n.oid = r.relnamespace "
+		"         where c.contype = 'f') f "
+		" where $1 like replace(replace(replace("
+		"         prefix, '\\', '\\\\'), '%', '\\%'), '_', '\\_') || '%' "
+		"   and strpos(substr($1, length(prefix) + 1), ' ') = 0";
 	const char *params[1] = { name };
 
 	PGresult *result = PQexecParams(connection, sql, 1, NULL, params,
@@ -1620,7 +1669,19 @@ copydb_fkey_exists(PGconn *connection, const char *name, bool *exists)
 		return false;
 	}
 
-	*exists = streq(PQgetvalue(result, 0, 0), "t");
+	if (PQntuples(result) != 1)
+	{
+		log_error("Failed to look up foreign key %s on the target: %d rows",
+				  name,
+				  PQntuples(result));
+		PQclear(result);
+		return false;
+	}
+
+	*state = PQgetisnull(result, 0, 0) ? FKEY_MISSING :
+			 streq(PQgetvalue(result, 0, 0), "t") ? FKEY_VALIDATED :
+			 FKEY_NOT_VALIDATED;
+
 	PQclear(result);
 
 	return true;
