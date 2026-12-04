@@ -79,7 +79,9 @@ static bool copydb_create_fkey_hook(void *ctx, ArchiveContentItem *item);
 static bool copydb_create_pending_fkey(CreateFKContext *context);
 static bool copydb_exec_fkey_script(PGconn *connection, const char *sql,
 									FKError *error);
+static const char * copydb_sql_strstr(const char *sql, const char *needle);
 static char * copydb_fkey_not_valid_sql(const char *sql, bool *alreadyNotValid);
+static void copydb_free_fkey_error(FKError *error);
 static void copydb_strip_client_lines(char *sql, int serverVersion);
 static bool copydb_fkey_state(PGconn *connection, const char *name,
 							  FKeyState *state);
@@ -1643,6 +1645,7 @@ copydb_create_pending_fkey(CreateFKContext *context)
 			log_error("Failed to create foreign key %s NOT VALID: %s",
 					  name,
 					  skipError.message);
+			(void) copydb_free_fkey_error(&skipError);
 			return false;
 		}
 
@@ -1651,6 +1654,7 @@ copydb_create_pending_fkey(CreateFKContext *context)
 		{
 			++context->existing;
 			log_info("Skipping foreign key %s: %s", name, skipError.message);
+			(void) copydb_free_fkey_error(&skipError);
 			return true;
 		}
 
@@ -1666,6 +1670,7 @@ copydb_create_pending_fkey(CreateFKContext *context)
 				log_error("DETAIL: %s", skipError.detail);
 			}
 
+			(void) copydb_free_fkey_error(&skipError);
 			return false;
 		}
 
@@ -1705,11 +1710,19 @@ copydb_create_pending_fkey(CreateFKContext *context)
 		 */
 		++context->scanned;
 
-		return copydb_report_fkey_unvalidated(paths->fkUnvalidatedFilename,
-											  fkDumpId,
-											  name,
-											  &skipError);
+		bool reported =
+			copydb_report_fkey_unvalidated(paths->fkUnvalidatedFilename,
+										   fkDumpId,
+										   name,
+										   &skipError);
+
+		(void) copydb_free_fkey_error(&skipError);
+
+		return reported;
 	}
+
+	/* the scan failed, so nothing reads the refusal that led to it */
+	(void) copydb_free_fkey_error(&skipError);
 
 	if (error.connectionLost)
 	{
@@ -1926,6 +1939,68 @@ copydb_exec_fkey_script(PGconn *connection, const char *sql, FKError *error)
 
 
 /*
+ * copydb_sql_strstr finds the needle in the SQL, outside of double quoted
+ * identifiers, single quoted literals and line comments. A constraint name
+ * carries any 63 bytes it likes, including the keywords we search for, and
+ * pg_restore writes that name into a comment, a DROP and an ADD alike.
+ */
+static const char *
+copydb_sql_strstr(const char *sql, const char *needle)
+{
+	size_t len = strlen(needle);
+
+	for (const char *p = sql; *p != '\0'; p++)
+	{
+		if (*p == '"' || *p == '\'')
+		{
+			char quote = *p;
+
+			/* a doubled quote inside is an escaped one, not the end */
+			for (++p; *p != '\0'; p++)
+			{
+				if (*p == quote)
+				{
+					if (p[1] != quote)
+					{
+						break;
+					}
+					++p;
+				}
+			}
+
+			/* an unterminated quote leaves us no way to read the rest */
+			if (*p == '\0')
+			{
+				return NULL;
+			}
+
+			continue;
+		}
+
+		if (*p == '-' && p[1] == '-')
+		{
+			const char *eol = strchr(p, '\n');
+
+			if (eol == NULL)
+			{
+				return NULL;
+			}
+
+			p = eol;
+			continue;
+		}
+
+		if (strncmp(p, needle, len) == 0)
+		{
+			return p;
+		}
+	}
+
+	return NULL;
+}
+
+
+/*
  * copydb_fkey_not_valid_sql returns the SQL with NOT VALID at the end of its
  * ADD CONSTRAINT command, or NULL when it has none or has it already, which
  * alreadyNotValid tells apart: skip mode needs that case to read as success.
@@ -1933,27 +2008,33 @@ copydb_exec_fkey_script(PGconn *connection, const char *sql, FKError *error)
 static char *
 copydb_fkey_not_valid_sql(const char *sql, bool *alreadyNotValid)
 {
-	*alreadyNotValid = false;
+	if (alreadyNotValid != NULL)
+	{
+		*alreadyNotValid = false;
+	}
 
-	const char *add = strstr(sql, "ADD CONSTRAINT ");
+	const char *add = copydb_sql_strstr(sql, "ADD CONSTRAINT ");
 
 	if (add == NULL)
 	{
 		return NULL;
 	}
 
-	const char *end = strchr(add, ';');
+	const char *end = copydb_sql_strstr(add, ";");
 
 	if (end == NULL)
 	{
 		return NULL;
 	}
 
-	const char *notValid = strstr(add, " NOT VALID");
+	const char *notValid = copydb_sql_strstr(add, " NOT VALID");
 
 	if (notValid != NULL && notValid < end)
 	{
-		*alreadyNotValid = true;
+		if (alreadyNotValid != NULL)
+		{
+			*alreadyNotValid = true;
+		}
 		return NULL;
 	}
 
@@ -2030,16 +2111,29 @@ copydb_report_fkey_unvalidated(const char *filename,
 	JSON_Value *js = json_value_init_object();
 	JSON_Object *jsObj = json_value_get_object(js);
 
-	json_object_set_number(jsObj, "dumpId", dumpId);
-	json_object_set_string(jsObj, "name", name);
-	json_object_set_string(jsObj, "action",
-						   refusal == NULL ? FKEY_ACTION_NOT_VALID :
-						   FKEY_ACTION_VALIDATED);
+	bool ok =
+		json_object_set_number(jsObj, "dumpId", dumpId) == JSONSuccess &&
+		json_object_set_string(jsObj, "name", name) == JSONSuccess &&
+		json_object_set_string(jsObj, "action",
+							   refusal == NULL ? FKEY_ACTION_NOT_VALID :
+							   FKEY_ACTION_VALIDATED) == JSONSuccess;
 
-	if (refusal != NULL)
+	if (ok && refusal != NULL)
 	{
-		json_object_set_string(jsObj, "sqlstate", refusal->sqlstate);
-		json_object_set_string(jsObj, "message", refusal->message);
+		ok = json_object_set_string(jsObj, "sqlstate",
+									refusal->sqlstate) == JSONSuccess &&
+			 json_object_set_string(jsObj, "message",
+									refusal->message) == JSONSuccess;
+	}
+
+	/* parson refuses a string that is not valid UTF-8, among other reasons */
+	if (!ok)
+	{
+		log_error("Failed to write foreign key %s as JSON for report \"%s\"",
+				  name,
+				  filename);
+		json_value_free(js);
+		return false;
 	}
 
 	return copydb_report_fkey_line(filename, js);
@@ -2079,6 +2173,21 @@ copydb_report_fkey_line(const char *filename, JSON_Value *js)
 	}
 
 	return success;
+}
+
+
+/*
+ * copydb_free_fkey_error frees what copydb_exec_fkey_script allocated. It must
+ * not be called on an FKError whose message is a literal of ours.
+ */
+static void
+copydb_free_fkey_error(FKError *error)
+{
+	free(error->message);
+	free(error->detail);
+
+	error->message = NULL;
+	error->detail = NULL;
 }
 
 
