@@ -700,6 +700,14 @@ The following options are available to ``pgcopydb clone``:
   ``pgcopydb compare schema`` does not look at foreign keys at all, so it will
   not tell you that the target holds one that is not validated.
 
+  A later run of the same work directory without this option does not validate
+  those foreign keys either, and it must not: it reads
+  ``schema/fkeys-unvalidated.json`` and leaves a foreign key that the report
+  names where it is, rather than calling intact rows a violation. ``ALTER TABLE
+  ... VALIDATE CONSTRAINT`` is the way to validate them. That provenance lives
+  in the work directory, so a run that starts from an empty one treats a
+  ``NOT VALID`` foreign key it finds on the target as one it did not make.
+
   Where Postgres refuses ``NOT VALID``, on a partitioned table before Postgres
   18, the foreign key is created with its scan, which is slow but complete, and
   reported with that reason. The run does not fail for it. Should that scan then
