@@ -1550,18 +1550,30 @@ copydb_create_pending_fkey(CreateFKContext *context)
 		 */
 		if (context->skip)
 		{
+			log_debug("Skipping foreign key %s, the target holds it NOT VALID",
+					  name);
+
 			if (alreadyNotValid)
 			{
 				++context->existing;
-			}
-			else
-			{
-				++context->unvalidated;
+				return true;
 			}
 
-			log_debug("Skipping foreign key %s, the target holds it NOT VALID",
-					  name);
-			return true;
+			++context->unvalidated;
+
+			/*
+			 * The summary line sends its reader to the report, so a count that
+			 * the file does not back would point at a file that may not exist.
+			 */
+			if (copydb_fkey_was_unvalidated(paths->fkUnvalidatedFilename, name))
+			{
+				return true;
+			}
+
+			return copydb_report_fkey_unvalidated(paths->fkUnvalidatedFilename,
+												  fkDumpId,
+												  name,
+												  NULL);
 		}
 
 		/*

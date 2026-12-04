@@ -193,6 +193,24 @@ check 'and it says where it came from' \
 check 'a reported NOT VALID key does not fail the run' 0 "${rc}"
 
 #
+# a work directory whose report is gone, over a target that already holds those
+# keys: the summary line sends its reader to that file, and the operator puts
+# the path in a status field, so the count has to be backed by the file again
+#
+rm -f "${report}"
+force_post_data "${dir}"
+
+log2d=/tmp/fk-skip-report-gone.log
+rc=0
+pgcopydb clone --dir "${dir}" --resume --not-consistent --no-owner \
+         --skip-fk-validation > "${log2d}" 2>&1 || rc=$?
+cat "${log2d}"
+check 'a lost report does not fail the run' 0 "${rc}"
+check 'the report is written again' "${want_unvalidated}" "$(wc -l < "${report}")"
+check 'and the summary line is backed by it' yes \
+      "$(logged "Foreign keys created without validation: ${want_unvalidated} created NOT VALID, 0 validated because PostgreSQL refuses NOT VALID, see \"${report}\"" "${log2d}")"
+
+#
 # without the flag: the same foreign keys arrive validated
 #
 dir2=/tmp/fk-skip-off
