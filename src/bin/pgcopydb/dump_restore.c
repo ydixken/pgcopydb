@@ -41,6 +41,29 @@ static bool copydb_restore_replica_identity(CopyDataSpec *specs);
 typedef struct CreateFKContext CreateFKContext;
 typedef struct FKError FKError;
 
+/* the "action" values of the fkeys-violated.json report */
+#define FKEY_ACTION_NOT_VALID "not valid"
+#define FKEY_ACTION_NOT_CREATED "not created"
+
+/* the operator reads log lines, not exit codes, so this prefix is a contract */
+#define FKEY_NOT_CREATED_PREFIX "Foreign key not created: "
+
+typedef struct FKMissingContext
+{
+	const char *filename;
+	PGconn *connection;
+	bool missing;
+} FKMissingContext;
+
+typedef enum
+{
+	FKEY_MISSING = 0,
+	FKEY_VALIDATED,
+	FKEY_NOT_VALIDATED
+} FKeyState;
+
+static bool copydb_fkey_missing_hook(void *ctx, char *line);
+
 static bool copydb_write_fk_restore_list(CopyDataSpec *specs);
 static bool copydb_create_fkey_hook(void *ctx, ArchiveContentItem *item);
 static bool copydb_create_pending_fkey(CreateFKContext *context);
@@ -48,8 +71,8 @@ static bool copydb_exec_fkey_script(PGconn *connection, const char *sql,
 									FKError *error);
 static char * copydb_fkey_not_valid_sql(const char *sql);
 static void copydb_strip_client_lines(char *sql, int serverVersion);
-static bool copydb_fkey_exists(PGconn *connection, const char *name,
-							   bool *exists);
+static bool copydb_fkey_state(PGconn *connection, const char *name,
+							  FKeyState *state);
 static bool copydb_report_fkey_violation(const char *filename,
 										 int dumpId,
 										 const char *name,
@@ -619,6 +642,7 @@ copydb_target_finalize_schema(CopyDataSpec *specs)
 	{
 		log_info("Skipping pg_restore for --section=post-data, "
 				 "done on a previous run");
+
 		return true;
 	}
 
@@ -1412,15 +1436,15 @@ copydb_create_pending_fkey(CreateFKContext *context)
 
 	context->fkDumpId = 0;
 
-	bool exists = false;
+	FKeyState state = FKEY_MISSING;
 
-	if (!copydb_fkey_exists(context->connection, name, &exists))
+	if (!copydb_fkey_state(context->connection, name, &state))
 	{
-		log_error("Failed to look up foreign key %s on the target", name);
+		/* errors have already been logged */
 		return false;
 	}
 
-	if (exists)
+	if (state == FKEY_VALIDATED)
 	{
 		++context->existing;
 		log_debug("Skipping foreign key %s, it exists on the target", name);
@@ -1459,6 +1483,40 @@ copydb_create_pending_fkey(CreateFKContext *context)
 	}
 
 	(void) copydb_strip_client_lines(sql, PQserverVersion(context->connection));
+
+	char *notValidSQL = copydb_fkey_not_valid_sql(sql);
+
+	/*
+	 * pg_dump writes NOT VALID for a key the source holds that way, so only a
+	 * key whose SQL asks for a valid one was left NOT VALID by an attempt that
+	 * died after creating it: creating it again would only return 42710.
+	 */
+	if (state == FKEY_NOT_VALIDATED)
+	{
+		if (notValidSQL == NULL)
+		{
+			++context->existing;
+			log_debug("Skipping foreign key %s, the source holds it NOT VALID",
+					  name);
+			return true;
+		}
+
+		++context->notValid;
+		log_warn("Foreign key %s is on the target NOT VALID, from a previous "
+				 "attempt: new rows are checked, the existing ones are not",
+				 name);
+
+		FKError found = { 0 };
+
+		found.message = "a previous attempt created it NOT VALID";
+
+		return copydb_report_fkey_violation(paths->fkViolationsFilename,
+											fkDumpId,
+											name,
+											&found,
+											true,
+											NULL);
+	}
 
 	log_info("Creating foreign key %s", name);
 
@@ -1509,7 +1567,6 @@ copydb_create_pending_fkey(CreateFKContext *context)
 			 error.detail != NULL ? " " : "",
 			 error.detail != NULL ? error.detail : "");
 
-	char *notValidSQL = copydb_fkey_not_valid_sql(sql);
 	FKError notValidError = { 0 };
 	bool notValid = false;
 
@@ -1523,11 +1580,24 @@ copydb_create_pending_fkey(CreateFKContext *context)
 										   notValidSQL,
 										   &notValidError);
 
-		if (!notValid && notValidError.connectionLost)
+		/*
+		 * The first attempt fails the run for every SQLSTATE but 23503, and a
+		 * deadlock or a full disk reaches the second one just as well. Only
+		 * 42809, the refusal of NOT VALID itself, leaves the foreign key out.
+		 */
+		if (!notValid &&
+			!streq(notValidError.sqlstate, STR_ERRCODE_WRONG_OBJECT_TYPE))
 		{
-			log_error("Failed to create foreign key %s NOT VALID: %s",
+			log_error("Failed to create foreign key %s NOT VALID: [%s] %s",
 					  name,
+					  notValidError.sqlstate,
 					  notValidError.message);
+
+			if (notValidError.detail != NULL)
+			{
+				log_error("DETAIL: %s", notValidError.detail);
+			}
+
 			return false;
 		}
 	}
@@ -1535,8 +1605,8 @@ copydb_create_pending_fkey(CreateFKContext *context)
 	if (notValid)
 	{
 		++context->notValid;
-		log_warn("Created foreign key %s NOT VALID in %" PRIu64 "s: "
-				 "new rows are checked, the existing ones are not",
+		log_warn("Created foreign key %s NOT VALID, new rows are checked and "
+				 "the existing ones are not, in %" PRIu64 "s",
 				 name,
 				 (uint64_t) time(NULL) - start);
 	}
@@ -1558,21 +1628,30 @@ copydb_create_pending_fkey(CreateFKContext *context)
 
 
 /*
- * copydb_fkey_exists sets exists when the target has a foreign key that the
- * pg_restore list name "schema table constraint owner" designates.
+ * copydb_fkey_state reports whether the target has the foreign key that the
+ * pg_restore list name "schema table constraint owner" designates, and whether
+ * it validated it: a NOT VALID one enforces nothing on the rows already there.
  */
 static bool
-copydb_fkey_exists(PGconn *connection, const char *name, bool *exists)
+copydb_fkey_state(PGconn *connection, const char *name, FKeyState *state)
 {
+	/*
+	 * The prefix match alone answers for the constraint "fk" when asked about
+	 * "fk one" on the same table, and skips a key it never created. What
+	 * follows the prefix is the owner, so a remainder with a space is no match.
+	 */
 	const char *sql =
-		"select exists(select 1 "
-		"  from pg_catalog.pg_constraint c "
-		"  join pg_catalog.pg_class r on r.oid = c.conrelid "
-		"  join pg_catalog.pg_namespace n on n.oid = r.relnamespace "
-		" where c.contype = 'f' "
-		"   and $1 like replace(replace(replace("
-		"         n.nspname || ' ' || r.relname || ' ' || c.conname || ' ',"
-		"         '\\', '\\\\'), '%', '\\%'), '_', '\\_') || '%')";
+		"select bool_or(convalidated) "
+		"  from (select c.convalidated, "
+		"               n.nspname || ' ' || r.relname || ' ' || "
+		"               c.conname || ' ' as prefix "
+		"          from pg_catalog.pg_constraint c "
+		"          join pg_catalog.pg_class r on r.oid = c.conrelid "
+		"          join pg_catalog.pg_namespace n on n.oid = r.relnamespace "
+		"         where c.contype = 'f') f "
+		" where $1 like replace(replace(replace("
+		"         prefix, '\\', '\\\\'), '%', '\\%'), '_', '\\_') || '%' "
+		"   and strpos(substr($1, length(prefix) + 1), ' ') = 0";
 	const char *params[1] = { name };
 
 	PGresult *result = PQexecParams(connection, sql, 1, NULL, params,
@@ -1585,7 +1664,19 @@ copydb_fkey_exists(PGconn *connection, const char *name, bool *exists)
 		return false;
 	}
 
-	*exists = streq(PQgetvalue(result, 0, 0), "t");
+	if (PQntuples(result) != 1)
+	{
+		log_error("Failed to look up foreign key %s on the target: %d rows",
+				  name,
+				  PQntuples(result));
+		PQclear(result);
+		return false;
+	}
+
+	*state = PQgetisnull(result, 0, 0) ? FKEY_MISSING :
+			 streq(PQgetvalue(result, 0, 0), "t") ? FKEY_VALIDATED :
+			 FKEY_NOT_VALIDATED;
+
 	PQclear(result);
 
 	return true;
@@ -1729,7 +1820,9 @@ copydb_report_fkey_violation(const char *filename,
 		json_object_set_string(jsObj, "detail", error->detail);
 	}
 
-	json_object_set_string(jsObj, "action", notValid ? "not valid" : "not created");
+	json_object_set_string(jsObj, "action",
+						   notValid ? FKEY_ACTION_NOT_VALID :
+						   FKEY_ACTION_NOT_CREATED);
 
 	if (!notValid)
 	{
@@ -1762,6 +1855,121 @@ copydb_report_fkey_violation(const char *filename,
 	}
 
 	return success;
+}
+
+
+/*
+ * copydb_fkeys_are_missing logs one error line per foreign key that the report
+ * file holds as not created and that the target still does not have, and
+ * returns whether it found any. It is the one place that logs that line, so a
+ * key is named once per run, and it answers from the target rather than from
+ * the report alone, so a key created by hand clears itself.
+ */
+bool
+copydb_fkeys_are_missing(const char *filename, const char *target_pguri)
+{
+	FKMissingContext context = { .filename = filename };
+
+	if (!file_exists(context.filename))
+	{
+		return false;
+	}
+
+	PGSQL dst = { 0 };
+
+	if (!pgsql_init(&dst, (char *) target_pguri, PGSQL_CONN_TARGET))
+	{
+		log_error(FKEY_NOT_CREATED_PREFIX "cannot reach the target to check "
+										  "the foreign keys of report \"%s\"",
+				  context.filename);
+		return true;
+	}
+
+	context.connection = pgsql_open_connection(&dst);
+
+	if (context.connection == NULL)
+	{
+		/* a target we cannot ask must not read as a run without violations */
+		log_error(FKEY_NOT_CREATED_PREFIX "cannot reach the target to check "
+										  "the foreign keys of report \"%s\"",
+				  context.filename);
+		return true;
+	}
+
+	bool read = file_iter_lines(context.filename, &context,
+								copydb_fkey_missing_hook);
+
+	(void) pgsql_finish(&dst);
+
+	if (!read)
+	{
+		/* a report we cannot read must not read as a run without violations */
+		log_error(FKEY_NOT_CREATED_PREFIX "cannot read the report \"%s\"",
+				  context.filename);
+		return true;
+	}
+
+	return context.missing;
+}
+
+
+/*
+ * copydb_fkey_missing_hook reads one JSON line of the report file and sets the
+ * context when the line holds a foreign key that the target still lacks.
+ */
+static bool
+copydb_fkey_missing_hook(void *ctx, char *line)
+{
+	FKMissingContext *context = (FKMissingContext *) ctx;
+
+	if (*line == '\0')
+	{
+		return true;
+	}
+
+	JSON_Value *js = json_parse_string(line);
+	JSON_Object *jsObj = json_value_get_object(js);
+	const char *action = json_object_get_string(jsObj, "action");
+	const char *name = json_object_get_string(jsObj, "name");
+
+	if (action == NULL || name == NULL)
+	{
+		log_error(FKEY_NOT_CREATED_PREFIX
+				  "cannot read a line of the report \"%s\": %s",
+				  context->filename,
+				  line);
+		context->missing = true;
+	}
+	else if (streq(action, FKEY_ACTION_NOT_CREATED))
+	{
+		FKeyState state = FKEY_MISSING;
+
+		if (!copydb_fkey_state(context->connection, name, &state))
+		{
+			/* errors have already been logged */
+			log_error(FKEY_NOT_CREATED_PREFIX "%s, and the target could not "
+											  "be asked whether it holds it, see \"%s\"",
+					  name,
+					  context->filename);
+			context->missing = true;
+		}
+		else if (state == FKEY_MISSING)
+		{
+			log_error(FKEY_NOT_CREATED_PREFIX "%s, see \"%s\"",
+					  name,
+					  context->filename);
+			context->missing = true;
+		}
+		else
+		{
+			log_info("Foreign key %s is on the target now, "
+					 "the report line is stale", name);
+		}
+	}
+
+	json_value_free(js);
+
+	return true;
 }
 
 

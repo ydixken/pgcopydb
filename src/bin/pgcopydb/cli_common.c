@@ -23,6 +23,7 @@
 #include "env_utils.h"
 #include "file_utils.h"
 #include "log.h"
+#include "multi_db.h"
 #include "parsing_utils.h"
 #include "string_utils.h"
 
@@ -1796,4 +1797,86 @@ cli_copy_prepare_specs(CopyDataSpec *copySpecs, CopyDataSection section)
 			exit(EXIT_CODE_BAD_ARGS);
 		}
 	}
+}
+
+
+/*
+ * cli_fkeys_exit_code is what a command that did every step exits with, and the
+ * one place that names a missing foreign key: it runs on every success exit, so
+ * a key is reported once rather than once per pass that looked at it.
+ */
+int
+cli_fkeys_exit_code(CopyDataSpec *copySpecs)
+{
+	if (!copySpecs->allDatabases)
+	{
+		return copydb_fkeys_are_missing(copySpecs->dumpPaths.fkViolationsFilename,
+										copySpecs->connStrings.target_pguri)
+			   ? EXIT_CODE_FATAL
+			   : EXIT_CODE_QUIT;
+	}
+
+	/* every database has its own work directory, so it has its own report */
+	DatabaseCatalog *instanceCatalog = &(copySpecs->catalogs.source);
+
+	if (!catalog_init(instanceCatalog))
+	{
+		log_error("Failed to open the instance catalog to read the foreign key "
+				  "reports of every database");
+		return EXIT_CODE_FATAL;
+	}
+
+	SourceDatabaseIterator iter = { .catalog = instanceCatalog };
+	bool missing = false;
+
+	if (!catalog_iter_s_database_init(&iter))
+	{
+		(void) catalog_close(instanceCatalog);
+		log_error("Failed to list the databases to read their foreign key "
+				  "reports");
+		return EXIT_CODE_FATAL;
+	}
+
+	for (;;)
+	{
+		if (!catalog_iter_s_database_next(&iter) || iter.dat == NULL)
+		{
+			break;
+		}
+
+		CopyFilePaths cfPaths = { 0 };
+		DumpPaths dumpPaths = { 0 };
+
+		sformat(cfPaths.schemadir, sizeof(cfPaths.schemadir), "%s/db/%s/schema",
+				copySpecs->cfPaths.topdir,
+				iter.dat->datname);
+
+		if (!copydb_prepare_dump_paths(&cfPaths, &dumpPaths))
+		{
+			/* errors have already been logged */
+			missing = true;
+			continue;
+		}
+
+		char *target_pguri = NULL;
+
+		if (!multidb_build_uri_for_database(copySpecs->connStrings.target_pguri,
+											iter.dat->datname,
+											&target_pguri))
+		{
+			/* errors have already been logged */
+			missing = true;
+			continue;
+		}
+
+		missing = copydb_fkeys_are_missing(dumpPaths.fkViolationsFilename,
+										   target_pguri) || missing;
+
+		free(target_pguri);
+	}
+
+	(void) catalog_iter_s_database_finish(&iter);
+	(void) catalog_close(instanceCatalog);
+
+	return missing ? EXIT_CODE_FATAL : EXIT_CODE_QUIT;
 }

@@ -164,4 +164,8 @@ bool cli_parse_bytes_pretty(const char *byteString,
 
 bool cli_prepare_pguris(ConnStrings *connStrings);
 
+/* copydb.h includes this header, so the spec stays incomplete here */
+struct CopyDataSpec;
+int cli_fkeys_exit_code(struct CopyDataSpec *copySpecs);
+
 #endif  /* CLI_COMMON_H */

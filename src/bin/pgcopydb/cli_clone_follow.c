@@ -558,7 +558,7 @@ cli_clone(int argc, char **argv)
 		}
 
 		cli_clone_all_databases_consolidated_summary(&copySpecs);
-		exit(EXIT_CODE_QUIT);
+		exit(cli_fkeys_exit_code(&copySpecs));
 	}
 
 	/*
@@ -568,7 +568,7 @@ cli_clone(int argc, char **argv)
 	if (copySpecs.follow)
 	{
 		(void) clone_and_follow(&copySpecs);
-		exit(EXIT_CODE_QUIT);
+		exit(cli_fkeys_exit_code(&copySpecs));
 	}
 
 	/*
@@ -610,6 +610,8 @@ cli_clone(int argc, char **argv)
 	{
 		exit(EXIT_CODE_INTERNAL_ERROR);
 	}
+
+	exit(cli_fkeys_exit_code(&copySpecs));
 }
 
 
@@ -983,7 +985,7 @@ cli_follow(int argc, char **argv)
 			exit(EXIT_CODE_INTERNAL_ERROR);
 		}
 
-		exit(EXIT_CODE_QUIT);
+		exit(cli_fkeys_exit_code(&copySpecs));
 	}
 
 	/* make sure that we have our own process local connection */
@@ -1017,6 +1019,8 @@ cli_follow(int argc, char **argv)
 		/* errors have already been logged */
 		exit(EXIT_CODE_INTERNAL_ERROR);
 	}
+
+	exit(cli_fkeys_exit_code(&copySpecs));
 }
 
 

@@ -123,6 +123,12 @@ The only difference is that the ``pgcopydb clone`` command also prepares
 and finishes the schema parts of the operations (pre-data, then post-data),
 which the ``pgcopydb copy data`` command ignores.
 
+``pgcopydb copy db`` finishes post-data, so it creates the foreign keys and
+ends the same way ``pgcopydb clone`` does: a foreign key that Postgres
+refuses to create ``NOT VALID`` is left out, the command exits with code 122
+once its other work is done, and it logs an error line that starts with
+``Foreign key not created:``. See :ref:`pgcopydb_clone` for the rest of it.
+
 .. _pgcopydb_copy_table_data:
 
 pgcopydb copy table-data
