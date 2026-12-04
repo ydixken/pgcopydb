@@ -1,12 +1,17 @@
 name: Run Tests
 
 on:
+  # Release branches take pull requests and cut releases, so they are gated
+  # like main. A glob rather than a list, because a list is what let PR #57
+  # merge into v0.18-fixes with no run at all.
   push:
     branches:
     - main
+    - 'v*-fixes'
   pull_request:
     branches:
     - main
+    - 'v*-fixes'
 
   # Manual trigger for a quick, PR-style run on any branch.
   # For a full PG16/17/18 matrix run, use the Nightly workflow instead.
