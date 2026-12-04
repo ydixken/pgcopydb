@@ -51,6 +51,7 @@ typedef struct FKError FKError;
 typedef struct FKMissingContext
 {
 	const char *filename;
+	PGconn *connection;
 	bool missing;
 } FKMissingContext;
 
@@ -641,9 +642,6 @@ copydb_target_finalize_schema(CopyDataSpec *specs)
 	{
 		log_info("Skipping pg_restore for --section=post-data, "
 				 "done on a previous run");
-
-		/* this run never retries them, so it has to report them again */
-		(void) copydb_fkeys_are_missing(specs->dumpPaths.fkViolationsFilename);
 
 		return true;
 	}
@@ -1369,9 +1367,6 @@ copydb_target_create_fkeys(CopyDataSpec *specs, RestoreOptions options)
 				 paths->fkViolationsFilename);
 	}
 
-	/* the run finishes its remaining steps, and then exits non-zero */
-	(void) copydb_fkeys_are_missing(paths->fkViolationsFilename);
-
 	return true;
 }
 
@@ -1865,11 +1860,13 @@ copydb_report_fkey_violation(const char *filename,
 
 /*
  * copydb_fkeys_are_missing logs one error line per foreign key that the report
- * file holds as not created, and returns whether it found any. The report, and
- * not a counter, is the state: a rerun skips the pass that wrote it.
+ * file holds as not created and that the target still does not have, and
+ * returns whether it found any. It is the one place that logs that line, so a
+ * key is named once per run, and it answers from the target rather than from
+ * the report alone, so a key created by hand clears itself.
  */
 bool
-copydb_fkeys_are_missing(const char *filename)
+copydb_fkeys_are_missing(const char *filename, const char *target_pguri)
 {
 	FKMissingContext context = { .filename = filename };
 
@@ -1878,7 +1875,33 @@ copydb_fkeys_are_missing(const char *filename)
 		return false;
 	}
 
-	if (!file_iter_lines(context.filename, &context, copydb_fkey_missing_hook))
+	PGSQL dst = { 0 };
+
+	if (!pgsql_init(&dst, (char *) target_pguri, PGSQL_CONN_TARGET))
+	{
+		log_error(FKEY_NOT_CREATED_PREFIX "cannot reach the target to check "
+										  "the foreign keys of report \"%s\"",
+				  context.filename);
+		return true;
+	}
+
+	context.connection = pgsql_open_connection(&dst);
+
+	if (context.connection == NULL)
+	{
+		/* a target we cannot ask must not read as a run without violations */
+		log_error(FKEY_NOT_CREATED_PREFIX "cannot reach the target to check "
+										  "the foreign keys of report \"%s\"",
+				  context.filename);
+		return true;
+	}
+
+	bool read = file_iter_lines(context.filename, &context,
+								copydb_fkey_missing_hook);
+
+	(void) pgsql_finish(&dst);
+
+	if (!read)
 	{
 		/* a report we cannot read must not read as a run without violations */
 		log_error(FKEY_NOT_CREATED_PREFIX "cannot read the report \"%s\"",
@@ -1892,7 +1915,7 @@ copydb_fkeys_are_missing(const char *filename)
 
 /*
  * copydb_fkey_missing_hook reads one JSON line of the report file and sets the
- * context when the line holds a foreign key that no pass created.
+ * context when the line holds a foreign key that the target still lacks.
  */
 static bool
 copydb_fkey_missing_hook(void *ctx, char *line)
@@ -1907,8 +1930,9 @@ copydb_fkey_missing_hook(void *ctx, char *line)
 	JSON_Value *js = json_parse_string(line);
 	JSON_Object *jsObj = json_value_get_object(js);
 	const char *action = json_object_get_string(jsObj, "action");
+	const char *name = json_object_get_string(jsObj, "name");
 
-	if (action == NULL)
+	if (action == NULL || name == NULL)
 	{
 		log_error(FKEY_NOT_CREATED_PREFIX
 				  "cannot read a line of the report \"%s\": %s",
@@ -1918,12 +1942,29 @@ copydb_fkey_missing_hook(void *ctx, char *line)
 	}
 	else if (streq(action, FKEY_ACTION_NOT_CREATED))
 	{
-		const char *name = json_object_get_string(jsObj, "name");
+		FKeyState state = FKEY_MISSING;
 
-		log_error(FKEY_NOT_CREATED_PREFIX "%s, see \"%s\"",
-				  name != NULL ? name : "",
-				  context->filename);
-		context->missing = true;
+		if (!copydb_fkey_state(context->connection, name, &state))
+		{
+			/* errors have already been logged */
+			log_error(FKEY_NOT_CREATED_PREFIX "%s, and the target could not "
+											  "be asked whether it holds it, see \"%s\"",
+					  name,
+					  context->filename);
+			context->missing = true;
+		}
+		else if (state == FKEY_MISSING)
+		{
+			log_error(FKEY_NOT_CREATED_PREFIX "%s, see \"%s\"",
+					  name,
+					  context->filename);
+			context->missing = true;
+		}
+		else
+		{
+			log_info("Foreign key %s is on the target now, "
+					 "the report line is stale", name);
+		}
 	}
 
 	json_value_free(js);

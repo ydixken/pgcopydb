@@ -71,13 +71,16 @@ check 'action on fkv.pt' "${action_pt}" \
 check 'reported key' 'Key (pid)=(999999) is not present in table "parent".' \
       "$(grep child_parent_fk "${report}" | jq -r .detail)"
 
-# the consuming operator classifies log lines, so the prefix is a contract
+# the consuming operator classifies log lines, so the prefix is a contract.
+# One line per foreign key, not one per pass that looked at it.
 if [ "${want_rc}" -ne 0 ]; then
     check 'the error line names the foreign key left out' yes \
           "$(logged 'Foreign key not created: .*pt_parent_fk' "${log}")"
+    check 'the error line appears once' 1 \
+          "$(grep -c 'Foreign key not created: ' "${log}" || true)"
 else
-    check 'no foreign key was left out' no \
-          "$(logged 'Foreign key not created: ' "${log}")"
+    check 'no foreign key was left out' 0 \
+          "$(grep -c 'Foreign key not created: ' "${log}" || true)"
 fi
 
 #
@@ -144,6 +147,27 @@ if [ "${want_rc}" -ne 0 ]; then
           "$(logged 'Foreign key not created: .*pt_parent_fk' "${log5}")"
 fi
 
+#
+# a foreign key created by hand clears itself. The verdict comes from the
+# target and not from the report, or the work directory would stay terminal
+# and the only way out would be to copy everything again.
+#
+if [ "${want_rc}" -ne 0 ]; then
+    sql "${TGT}" -c 'delete from fkv.pt where pid not in (select id from fkv.parent)' \
+                 -c 'alter table fkv.pt add constraint pt_parent_fk
+                     foreign key (pid) references fkv.parent (id)'
+    log6=/tmp/fk-violation-repaired.log
+    rc=0
+    pgcopydb clone --dir "${dir}" --resume --not-consistent --no-owner \
+             > "${log6}" 2>&1 || rc=$?
+    cat "${log6}"
+    check 'a repaired foreign key exits 0' 0 "${rc}"
+    check 'a repaired foreign key is not reported' 0 \
+          "$(grep -c 'Foreign key not created: ' "${log6}" || true)"
+    check 'the stale report line is called out' yes \
+          "$(logged 'the report line is stale' "${log6}")"
+fi
+
 # the old behaviour stays one variable away
 rc=0
 PGCOPYDB_FAIL_ON_FK_VIOLATION=true \
@@ -152,5 +176,42 @@ if [ "${rc}" -eq 0 ]; then
     echo "FAIL: PGCOPYDB_FAIL_ON_FK_VIOLATION=true did not fail the clone" >&2
     exit 1
 fi
+
+#
+# --all-databases keeps one report per database, under <topdir>/db/<datname>,
+# so a check on the top-level work directory sees none of them
+#
+createdb -h source -U postgres fkv2
+sql "${SRC%/*}/fkv2" -1 -f /usr/src/pgcopydb/source.sql > /dev/null
+
+adir=/tmp/fk-violation-alldb
+log7=/tmp/fk-violation-alldb.log
+rc=0
+pgcopydb clone --all-databases --dir "${adir}" --drop-if-exists --no-owner \
+         --skip-collations > "${log7}" 2>&1 || rc=$?
+cat "${log7}"
+check 'all-databases exit code' "${want_rc}" "${rc}"
+if [ "${want_rc}" -ne 0 ]; then
+    check 'all-databases names the report of the database that holds it' yes \
+          "$(logged 'Foreign key not created: .*db/fkv2/schema/fkeys-violated.json' "${log7}")"
+fi
+
+# the same two databases with their orphan rows gone must exit 0
+for d in postgres fkv2; do
+    sql "${SRC%/*}/${d}" \
+        -c 'delete from fkv.child where pid not in (select id from fkv.parent)' \
+        -c 'delete from fkv.pt where pid not in (select id from fkv.parent)' \
+        -c 'delete from fkv.sp where qid not in (select id from fkv.parent)' > /dev/null
+done
+
+bdir=/tmp/fk-violation-alldb-clean
+log8=/tmp/fk-violation-alldb-clean.log
+rc=0
+pgcopydb clone --all-databases --dir "${bdir}" --drop-if-exists --no-owner \
+         --skip-collations > "${log8}" 2>&1 || rc=$?
+cat "${log8}"
+check 'all-databases with no violation exits 0' 0 "${rc}"
+check 'all-databases with no violation reports nothing' 0 \
+      "$(grep -c 'Foreign key not created: ' "${log8}" || true)"
 
 echo "OK"

@@ -143,6 +143,13 @@ The ``pgcopydb clone`` command implements the following steps:
       that state, so a ``--resume`` that skips this step logs the same lines
       and exits the same way. It does not try those foreign keys again.
 
+      The verdict comes from the target and not from the report alone: a
+      foreign key of the report that the target holds by the time the command
+      ends counts as present, whoever created it. So after you create one by
+      hand, the next run of the same work directory exits 0 without being
+      told anything. A target that cannot be reached counts as missing,
+      because a check that did not run must not read as success.
+
 .. _superuser:
 
 Postgres privileges, superuser, and dump and restore

@@ -23,6 +23,7 @@
 #include "env_utils.h"
 #include "file_utils.h"
 #include "log.h"
+#include "multi_db.h"
 #include "parsing_utils.h"
 #include "string_utils.h"
 
@@ -1800,16 +1801,17 @@ cli_copy_prepare_specs(CopyDataSpec *copySpecs, CopyDataSection section)
 
 
 /*
- * cli_fkeys_exit_code is what a command that did every step exits with. A
- * foreign key that no pass created makes it non-zero: the copy stands, and the
- * report file still names the key after a rerun skipped the pass that found it.
+ * cli_fkeys_exit_code is what a command that did every step exits with, and the
+ * one place that names a missing foreign key: it runs on every success exit, so
+ * a key is reported once rather than once per pass that looked at it.
  */
 int
 cli_fkeys_exit_code(CopyDataSpec *copySpecs)
 {
 	if (!copySpecs->allDatabases)
 	{
-		return copydb_fkeys_are_missing(copySpecs->dumpPaths.fkViolationsFilename)
+		return copydb_fkeys_are_missing(copySpecs->dumpPaths.fkViolationsFilename,
+										copySpecs->connStrings.target_pguri)
 			   ? EXIT_CODE_FATAL
 			   : EXIT_CODE_QUIT;
 	}
@@ -1856,8 +1858,21 @@ cli_fkeys_exit_code(CopyDataSpec *copySpecs)
 			continue;
 		}
 
-		missing = copydb_fkeys_are_missing(dumpPaths.fkViolationsFilename) ||
-				  missing;
+		char *target_pguri = NULL;
+
+		if (!multidb_build_uri_for_database(copySpecs->connStrings.target_pguri,
+											iter.dat->datname,
+											&target_pguri))
+		{
+			/* errors have already been logged */
+			missing = true;
+			continue;
+		}
+
+		missing = copydb_fkeys_are_missing(dumpPaths.fkViolationsFilename,
+										   target_pguri) || missing;
+
+		free(target_pguri);
 	}
 
 	(void) catalog_iter_s_database_finish(&iter);
