@@ -2467,6 +2467,7 @@ multidb_init_entry(MultiDbEntry *entry, CopyDataSpec *parentSpecs,
 	dbSpecs->skipAnalyze = parentSpecs->skipAnalyze;
 	dbSpecs->skipDBproperties = parentSpecs->skipDBproperties;
 	dbSpecs->skipCtidSplit = parentSpecs->skipCtidSplit;
+	dbSpecs->skipFKValidation = parentSpecs->skipFKValidation;
 	dbSpecs->noRolesPasswords = parentSpecs->noRolesPasswords;
 	dbSpecs->failFast = parentSpecs->failFast;
 	dbSpecs->deferIndexes = parentSpecs->deferIndexes;
@@ -2850,6 +2851,7 @@ multidb_init_db_specs(CopyDataSpec *dbSpecs,
 	dbSpecs->skipAnalyze = parent->skipAnalyze;
 	dbSpecs->skipDBproperties = parent->skipDBproperties;
 	dbSpecs->skipCtidSplit = parent->skipCtidSplit;
+	dbSpecs->skipFKValidation = parent->skipFKValidation;
 	dbSpecs->noRolesPasswords = parent->noRolesPasswords;
 	dbSpecs->failFast = parent->failFast;
 	dbSpecs->deferIndexes = parent->deferIndexes;
