@@ -121,6 +121,29 @@ if [ "${want_rc}" -ne 0 ]; then
           "$(logged 'Foreign key not created: .*pt_parent_fk' "${log3}")"
 fi
 
+#
+# the exit code must not depend on which command ran the pass: restore
+# post-data reads the report of the work directory it is given, and copy db
+# creates the foreign keys itself
+#
+log4=/tmp/fk-violation-restore.log
+rc=0
+pgcopydb restore post-data --dir "${dir}" --resume --not-consistent --no-owner \
+         > "${log4}" 2>&1 || rc=$?
+cat "${log4}"
+check 'restore post-data exit code' "${want_rc}" "${rc}"
+
+log5=/tmp/fk-violation-copy.log
+rc=0
+pgcopydb copy db --dir /tmp/fk-violation-copy --drop-if-exists --no-owner \
+         > "${log5}" 2>&1 || rc=$?
+cat "${log5}"
+check 'copy db exit code' "${want_rc}" "${rc}"
+if [ "${want_rc}" -ne 0 ]; then
+    check 'copy db names the foreign key left out' yes \
+          "$(logged 'Foreign key not created: .*pt_parent_fk' "${log5}")"
+fi
+
 # the old behaviour stays one variable away
 rc=0
 PGCOPYDB_FAIL_ON_FK_VIOLATION=true \

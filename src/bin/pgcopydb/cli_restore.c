@@ -465,6 +465,8 @@ cli_restore_schema(int argc, char **argv)
 		/* errors have already been logged */
 		exit(EXIT_CODE_INTERNAL_ERROR);
 	}
+
+	exit(cli_fkeys_exit_code(&copySpecs));
 }
 
 
@@ -527,6 +529,8 @@ cli_restore_schema_post_data(int argc, char **argv)
 		/* errors have already been logged */
 		exit(EXIT_CODE_INTERNAL_ERROR);
 	}
+
+	exit(cli_fkeys_exit_code(&copySpecs));
 }
 
 

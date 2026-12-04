@@ -278,6 +278,8 @@ cli_copy_schema(int argc, char **argv)
 		/* errors have already been logged */
 		exit(EXIT_CODE_TARGET);
 	}
+
+	exit(cli_fkeys_exit_code(&copySpecs));
 }
 
 

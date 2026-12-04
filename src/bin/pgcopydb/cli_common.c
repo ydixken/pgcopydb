@@ -1797,3 +1797,71 @@ cli_copy_prepare_specs(CopyDataSpec *copySpecs, CopyDataSection section)
 		}
 	}
 }
+
+
+/*
+ * cli_fkeys_exit_code is what a command that did every step exits with. A
+ * foreign key that no pass created makes it non-zero: the copy stands, and the
+ * report file still names the key after a rerun skipped the pass that found it.
+ */
+int
+cli_fkeys_exit_code(CopyDataSpec *copySpecs)
+{
+	if (!copySpecs->allDatabases)
+	{
+		return copydb_fkeys_are_missing(copySpecs->dumpPaths.fkViolationsFilename)
+			   ? EXIT_CODE_FATAL
+			   : EXIT_CODE_QUIT;
+	}
+
+	/* every database has its own work directory, so it has its own report */
+	DatabaseCatalog *instanceCatalog = &(copySpecs->catalogs.source);
+
+	if (!catalog_init(instanceCatalog))
+	{
+		log_error("Failed to open the instance catalog to read the foreign key "
+				  "reports of every database");
+		return EXIT_CODE_FATAL;
+	}
+
+	SourceDatabaseIterator iter = { .catalog = instanceCatalog };
+	bool missing = false;
+
+	if (!catalog_iter_s_database_init(&iter))
+	{
+		(void) catalog_close(instanceCatalog);
+		log_error("Failed to list the databases to read their foreign key "
+				  "reports");
+		return EXIT_CODE_FATAL;
+	}
+
+	for (;;)
+	{
+		if (!catalog_iter_s_database_next(&iter) || iter.dat == NULL)
+		{
+			break;
+		}
+
+		CopyFilePaths cfPaths = { 0 };
+		DumpPaths dumpPaths = { 0 };
+
+		sformat(cfPaths.schemadir, sizeof(cfPaths.schemadir), "%s/db/%s/schema",
+				copySpecs->cfPaths.topdir,
+				iter.dat->datname);
+
+		if (!copydb_prepare_dump_paths(&cfPaths, &dumpPaths))
+		{
+			/* errors have already been logged */
+			missing = true;
+			continue;
+		}
+
+		missing = copydb_fkeys_are_missing(dumpPaths.fkViolationsFilename) ||
+				  missing;
+	}
+
+	(void) catalog_iter_s_database_finish(&iter);
+	(void) catalog_close(instanceCatalog);
+
+	return missing ? EXIT_CODE_FATAL : EXIT_CODE_QUIT;
+}

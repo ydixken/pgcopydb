@@ -49,6 +49,12 @@ schema definitions from the given ``pgcopydb dump schema`` export directory.
 This command is not compatible with using Postgres files directly, it must
 be fed with the directory output from the ``pgcopydb dump ...`` commands.
 
+This command creates the foreign keys, so it ends the same way
+``pgcopydb clone`` does: a foreign key that Postgres refuses to create
+``NOT VALID`` is left out, the command exits with code 122 once its other
+work is done, and it logs an error line that starts with
+``Foreign key not created:``. See :ref:`pgcopydb_clone` for the rest of it.
+
 .. include:: ../include/restore-post-data.rst
 
 .. _pgcopydb_restore_roles:

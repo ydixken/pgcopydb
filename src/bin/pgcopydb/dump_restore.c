@@ -643,7 +643,7 @@ copydb_target_finalize_schema(CopyDataSpec *specs)
 				 "done on a previous run");
 
 		/* this run never retries them, so it has to report them again */
-		(void) copydb_fkeys_are_missing(specs);
+		(void) copydb_fkeys_are_missing(specs->dumpPaths.fkViolationsFilename);
 
 		return true;
 	}
@@ -1370,7 +1370,7 @@ copydb_target_create_fkeys(CopyDataSpec *specs, RestoreOptions options)
 	}
 
 	/* the run finishes its remaining steps, and then exits non-zero */
-	(void) copydb_fkeys_are_missing(specs);
+	(void) copydb_fkeys_are_missing(paths->fkViolationsFilename);
 
 	return true;
 }
@@ -1869,11 +1869,9 @@ copydb_report_fkey_violation(const char *filename,
  * not a counter, is the state: a rerun skips the pass that wrote it.
  */
 bool
-copydb_fkeys_are_missing(CopyDataSpec *specs)
+copydb_fkeys_are_missing(const char *filename)
 {
-	FKMissingContext context = {
-		.filename = specs->dumpPaths.fkViolationsFilename
-	};
+	FKMissingContext context = { .filename = filename };
 
 	if (!file_exists(context.filename))
 	{
