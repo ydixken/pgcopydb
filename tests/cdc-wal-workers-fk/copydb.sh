@@ -6,8 +6,9 @@ set -euo pipefail
 # endpos, so a TRUNCATE of a referenced table applies on its own worker and a
 # child row may land before its parent. Exit 0 means the foreign keys exist as
 # on the source, a rerun creates them again only without the done file, and a
-# stop short of endpos leaves them pending. One worker creates them in
-# post-data as before. fk.k has no key, so a duplicate shows as a count.
+# stop short of endpos leaves them pending. One worker creates them during
+# post-data, in a pg_restore pass of their own. fk.k has no key, so a
+# duplicate shows as a count.
 
 SRC=${PGCOPYDB_SOURCE_PGURI}
 TGT=${PGCOPYDB_TARGET_PGURI}
@@ -230,8 +231,8 @@ fi
 check 'comment on child_parent_fk on the source' 'a child needs a parent' "$(comment "${SRC}")"
 
 #
-# one WAL worker: post-data creates the foreign keys before apply, and a
-# TRUNCATE of both tables applies as one statement
+# one WAL worker: the foreign keys are created before apply, in a pg_restore
+# pass of their own, and a TRUNCATE of both tables applies as one statement
 #
 start single 1 ''
 check 'single foreign keys on the target while following' "$(fkeys "${SRC}")" "$(fkeys "${TGT}")"
@@ -243,10 +244,12 @@ pgcopydb stream sentinel set endpos --dir "${dir}" "$(flush_lsn)" > /dev/null
 finish 120
 [ "${rc}" -eq 0 ] || fail "clone --follow exit ${rc}"
 check 'single tables' "$(digest "${SRC}")" "$(digest "${TGT}")"
-check 'single foreign key files' 'none' \
-      "$(ls "${dir}"/schema/fkeys* 2> /dev/null || echo none)"
+# the list of the pass, and nothing else: fkeys.done belongs to WAL workers,
+# fkey-one.* and fkeys-violated.json to the one-at-a-time fallback
+check 'single foreign key files' 'fkeys-filtered.list' \
+      "$(cd "${dir}"/schema && echo fkey*)"
 cleanup
-echo "OK one WAL worker creates the foreign keys in post-data"
+echo "OK one WAL worker creates the foreign keys in a pass of their own"
 
 #
 # three WAL workers, fk.parent on worker 0 and fk.child on worker 1: both
