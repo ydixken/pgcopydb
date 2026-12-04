@@ -34,7 +34,7 @@ fkey() {
 # in the log cannot tell a key this run created from one it found already there,
 # so the catalog of the target is the only honest answer.
 fkeys() {
-    sql "${TGT}" -c "select string_agg(conrelid::regclass || ' ' || conname ||
+    sql "${1:-${TGT}}" -c "select string_agg(conrelid::regclass || ' ' || conname ||
                                        '=' || convalidated, ' '
                                        order by conrelid::regclass::text, conname)
                        from pg_constraint where contype = 'f'"
@@ -128,8 +128,32 @@ cat "${log2}"
 check 'resume exit code' 0 "${rc}"
 check 'the foreign keys after the resume' "${skipped}" "$(fkeys)"
 check 'the resume reports nothing again' 3 "$(wc -l < "${report}")"
-check 'the resume logs no summary line' 0 \
-      "$(grep -c 'Foreign keys created without validation' "${log2}" || true)"
+# a resume creates nothing, and the summary line must still say how many
+# foreign keys the target holds unvalidated, or absence reads as success
+check 'the resume reports the state of the target' yes \
+      "$(logged "Foreign keys created without validation: ${want_unvalidated} created NOT VALID, 0 validated because PostgreSQL refuses NOT VALID, see \"${report}\"" "${log2}")"
+
+#
+# the same work directory without the flag: our report says those keys were
+# left NOT VALID on purpose, so they stay that way and intact data is never
+# called broken. Without the flag the keys are not validated either.
+#
+sqlite3 -init /dev/null -batch "${dir}/schema/source.db" \
+        "update timings set done_time_epoch = null where label = 'Finalize Schema'"
+
+log2b=/tmp/fk-skip-rerun-off.log
+rc=0
+pgcopydb clone --dir "${dir}" --resume --not-consistent --no-owner \
+    > "${log2b}" 2>&1 || rc=$?
+cat "${log2b}"
+check 'rerun without the flag exit code' 0 "${rc}"
+check 'the foreign keys after a rerun without the flag' "${skipped}" "$(fkeys)"
+check 'the rerun writes no violation report' no \
+      "$(exists "${dir}/schema/fkeys-violated.json")"
+check 'the rerun says why it keeps them' yes \
+      "$(logged 'Keeping foreign key fks child child_parent_fk .* left it so' "${log2b}")"
+check 'the rerun claims no work of its own' 0 \
+      "$(grep -c 'Foreign keys created without validation' "${log2b}" || true)"
 
 #
 # without the flag: the same foreign keys arrive validated
@@ -160,6 +184,28 @@ PGCOPYDB_FAIL_ON_FK_VIOLATION=true \
 cat "${log4}"
 check 'exit code with the switch set too' 0 "${rc}"
 check 'the foreign keys with the switch set too' "${skipped}" "$(fkeys)"
+
+#
+# --all-databases builds one spec per database, so the flag has to be copied
+# into each of them. Without that every foreign key arrives validated and
+# nothing in the log says so, on the path with the most data.
+#
+createdb -h source -U postgres fks2
+sql "${SRC%/*}/fks2" -1 -f /usr/src/pgcopydb/source.sql > /dev/null
+
+sql "${TGT}" -c 'drop schema if exists fks cascade' > /dev/null
+dropdb -h target -U postgres --if-exists fks2
+
+dir5=/tmp/fk-skip-alldb
+log6=/tmp/fk-skip-alldb.log
+rc=0
+pgcopydb clone --all-databases --dir "${dir5}" --no-owner --skip-collations \
+         --skip-fk-validation > "${log6}" 2>&1 || rc=$?
+cat "${log6}"
+check 'all-databases exit code' 0 "${rc}"
+check 'the foreign keys of the database it connected to' "${skipped}" "$(fkeys)"
+check 'the foreign keys of the other database' "${skipped}" \
+      "$(fkeys "${TGT%/*}/fks2")"
 
 #
 # where the two mechanisms meet: a partitioned table whose rows violate the
