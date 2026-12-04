@@ -15,7 +15,10 @@ insert into fkv.child select g, g, 'c' from generate_series(1, 500) g;
 create table fkv.ok (id bigint primary key, pid bigint references fkv.parent (id));
 insert into fkv.ok select g, g from generate_series(1, 300) g;
 
-create table fkv.pt (id bigint primary key, pid bigint) partition by range (id);
+-- no primary key: post-data restores a partitioned table's own primary key
+-- again on a rerun, which fails with "multiple primary keys", and the second
+-- attempt below needs post-data to get through to the foreign keys.
+create table fkv.pt (id bigint, pid bigint) partition by range (id);
 create table fkv.pt_1 partition of fkv.pt for values from (0) to (1000000);
 alter table fkv.pt
   add constraint pt_parent_fk foreign key (pid) references fkv.parent (id);
