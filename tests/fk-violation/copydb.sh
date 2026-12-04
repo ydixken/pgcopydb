@@ -188,10 +188,30 @@ fi
 
 #
 # --all-databases keeps one report per database, under <topdir>/db/<datname>,
-# so a check on the top-level work directory sees none of them
+# so a check on the top-level work directory sees none of them. fkv2 keeps its
+# orphan rows and postgres does not, so the run has to finish both databases
+# and only then report the one that left a foreign key out.
 #
 createdb -h source -U postgres fkv2
 sql "${SRC%/*}/fkv2" -1 -f /usr/src/pgcopydb/source.sql > /dev/null
+
+# drop_orphans uri: the rows that violate a foreign key marked valid
+drop_orphans() {
+    sql "$1" -c 'delete from fkv.child where pid not in (select id from fkv.parent)' \
+             -c 'delete from fkv.pt where pid not in (select id from fkv.parent)' \
+             -c 'delete from fkv.sp where qid not in (select id from fkv.parent)' > /dev/null
+}
+
+# counts uri: one row per table of the fkv schema, to compare source to target
+counts() {
+    sql "$1" -c "select string_agg(t || '=' || n, ' ' order by t) from (
+                   select 'parent' t, count(*) n from fkv.parent
+                   union all select 'child', count(*) from fkv.child
+                   union all select 'ok', count(*) from fkv.ok
+                   union all select 'pt', count(*) from fkv.pt
+                   union all select 'sp', count(*) from fkv.sp
+                   union all select 'nv', count(*) from fkv.nv) x"
+}
 
 # --all-databases creates the target databases itself and cannot drop the one
 # it is connected to, so the target starts from nothing instead of
@@ -205,21 +225,26 @@ alldb() {
     cat "$2"
 }
 
+drop_orphans "${SRC}"
+
 log7=/tmp/fk-violation-alldb.log
 alldb /tmp/fk-violation-alldb "${log7}"
 check 'all-databases exit code' "${want_rc}" "${rc}"
 if [ "${want_rc}" -ne 0 ]; then
     check 'all-databases names the report of the database that holds it' yes \
           "$(logged 'Foreign key not created: .*db/fkv2/schema/fkeys-violated.json' "${log7}")"
+    check 'the database without the violation is not reported' no \
+          "$(logged 'Foreign key not created: .*db/postgres/schema' "${log7}")"
 fi
 
-# the same two databases with their orphan rows gone must exit 0
-for d in postgres fkv2; do
-    sql "${SRC%/*}/${d}" \
-        -c 'delete from fkv.child where pid not in (select id from fkv.parent)' \
-        -c 'delete from fkv.pt where pid not in (select id from fkv.parent)' \
-        -c 'delete from fkv.sp where qid not in (select id from fkv.parent)' > /dev/null
-done
+# the run finishes the copy and reports afterwards, so both databases are whole
+check 'the database without the violation arrived whole' "$(counts "${SRC}")" \
+      "$(counts "${TGT}")"
+check 'the database with the violation arrived whole' "$(counts "${SRC%/*}/fkv2")" \
+      "$(counts "${TGT%/*}/fkv2")"
+
+# with no violation left anywhere, the same two databases must exit 0
+drop_orphans "${SRC%/*}/fkv2"
 
 log8=/tmp/fk-violation-alldb-clean.log
 alldb /tmp/fk-violation-alldb-clean "${log8}"
