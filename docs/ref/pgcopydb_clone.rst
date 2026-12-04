@@ -139,7 +139,11 @@ The ``pgcopydb clone`` command implements the following steps:
       Creating a foreign key scans the whole child table to validate the rows
       that were just copied. The ``--skip-fk-validation`` option skips that
       scan for every foreign key, which trades the check on those rows for
-      the time it takes.
+      the time it takes. It also changes the shape of this step: the foreign
+      keys are created one at a time instead of in one pass, and one that
+      Postgres refuses to create ``NOT VALID`` is created with its scan
+      rather than left out, so none of them makes the command exit with code
+      122.
 
       A foreign key that is left out does not stop the run. The steps that
       follow all run, and the command then exits with code 122 and logs one
@@ -964,8 +968,9 @@ The following options are available to ``pgcopydb clone``:
   The foreign keys stay off the target until every worker reached endpos, because the worker of a referenced table applies a TRUNCATE of that table without the tables of the other workers.
   The post-data step leaves the foreign keys and their comments out, and once every worker reached endpos a second ``pg_restore`` pass creates them, and keeps ``NOT VALID`` and ``NOT ENFORCED`` as on the source.
   It validates every foreign key that the rows of the target satisfy, and creates one they violate ``NOT VALID`` instead, as in step 10 above.
+  ``--skip-fk-validation`` changes that pass: it creates every foreign key ``NOT VALID``, whatever the rows of the target hold, and validates none.
   Exit 0 means that the foreign keys exist, and a command that stops before that, on a signal or an error, exits with an error and logs ``Foreign keys are pending``.
-  A foreign key that Postgres refuses to create ``NOT VALID`` is left out, and the command exits with code 122 after the steps that follow have run.
+  A foreign key that Postgres refuses to create ``NOT VALID`` is left out, and the command exits with code 122 after the steps that follow have run, unless ``--skip-fk-validation`` is in effect: that option has such a foreign key created with its scan instead.
   See :ref:`resuming_operations` for a rerun.
 
   A value above 1 requires a source running Postgres 13 or later, the pgoutput plugin, a publication that pgcopydb manages (no ``--publication``), no ``--all-databases``, ``--follow``, a slot name of at most 51 bytes and an origin of at most 59 bytes.

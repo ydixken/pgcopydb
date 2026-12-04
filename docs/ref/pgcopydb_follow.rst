@@ -573,10 +573,11 @@ The following options are available to ``pgcopydb follow``:
   The foreign keys stay off the target until every worker reached endpos, because the worker of a referenced table applies a TRUNCATE of that table without the tables of the other workers.
   The post-data step leaves the foreign keys and their comments out, and once every worker reached endpos a second ``pg_restore`` pass creates them, and keeps ``NOT VALID`` and ``NOT ENFORCED`` as on the source.
   It validates every foreign key that the rows of the target satisfy, and creates one they violate ``NOT VALID`` instead, see ``PGCOPYDB_FAIL_ON_FK_VIOLATION`` in :ref:`pgcopydb_clone`.
+  ``--skip-fk-validation`` changes that pass: it creates every foreign key ``NOT VALID``, whatever the rows of the target hold, and validates none.
   ``pgcopydb follow`` reads them from ``schema/schema.dump`` in the work directory, as ``pgcopydb clone`` writes it, and fails at endpos when that file is missing.
   With a target that already has the foreign keys, as after ``pgcopydb clone`` without ``--follow``, a TRUNCATE of a referenced table on the source fails the worker of that table.
   Exit 0 means that the foreign keys exist, and a command that stops before that, on a signal or an error, exits with an error and logs ``Foreign keys are pending``.
-  A foreign key that Postgres refuses to create ``NOT VALID`` is left out, and the command exits with code 122 and logs an error line that starts with ``Foreign key not created:``.
+  A foreign key that Postgres refuses to create ``NOT VALID`` is left out, and the command exits with code 122 and logs an error line that starts with ``Foreign key not created:``, unless ``--skip-fk-validation`` is in effect: that option has such a foreign key created with its scan instead.
   See :ref:`resuming_operations` for a rerun.
 
   A value above 1 requires a source running Postgres 13 or later, the pgoutput plugin, a publication that pgcopydb manages (no ``--publication``), no ``--all-databases``, a slot name of at most 51 bytes and an origin of at most 59 bytes.
