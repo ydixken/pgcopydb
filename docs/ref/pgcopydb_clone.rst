@@ -136,6 +136,11 @@ The ``pgcopydb clone`` command implements the following steps:
       Fix the rows, then run ``ALTER TABLE ... VALIDATE CONSTRAINT`` or create
       the foreign key. See ``PGCOPYDB_FAIL_ON_FK_VIOLATION``.
 
+      Creating a foreign key scans the whole child table to validate the rows
+      that were just copied. The ``--skip-fk-validation`` option skips that
+      scan for every foreign key, which trades the check on those rows for
+      the time it takes.
+
       A foreign key that is left out does not stop the run. The steps that
       follow all run, and the command then exits with code 122 and logs one
       error line per such foreign key, starting with
@@ -678,6 +683,35 @@ The following options are available to ``pgcopydb clone``:
   if there isn't a unique integer column in the table. However, in some cases
   you may want to skip this splitting process if the CTID range scan is slow
   in the underlying system.
+
+--skip-fk-validation
+
+  Create every foreign key ``NOT VALID``, which skips the scan that validates
+  the rows already on the target. Each one of those scans reads a whole table,
+  so on a large migration this is the difference between minutes and hours.
+
+  The end state is this: the foreign key is on the target and Postgres enforces
+  it on every write that follows, and the rows that pgcopydb copied are never
+  checked against it. Run ``ALTER TABLE ... VALIDATE CONSTRAINT`` when you want
+  that check, at a time of your choosing. The foreign keys to validate are
+  listed in ``schema/fkeys-unvalidated.json`` of the work directory, one JSON
+  object per line, and the run logs one summary line that names the file.
+
+  ``pgcopydb compare schema`` does not look at foreign keys at all, so it will
+  not tell you that the target holds one that is not validated.
+
+  Where Postgres refuses ``NOT VALID``, on a partitioned table before Postgres
+  18, the foreign key is created with its scan, which is slow but complete, and
+  reported with that reason. The run does not fail for it. Should that scan then
+  find a row that violates the foreign key, the key is a violation like any
+  other: it goes to ``schema/fkeys-violated.json`` and the rules of
+  ``PGCOPYDB_FAIL_ON_FK_VIOLATION`` apply.
+
+  This option and ``PGCOPYDB_FAIL_ON_FK_VIOLATION`` answer for different
+  things. A foreign key created ``NOT VALID`` cannot be violated by the rows
+  already there, because Postgres does not look at them.
+
+  The command ``pgcopydb copy db`` takes this option too.
 
 --defer-indexes
 
