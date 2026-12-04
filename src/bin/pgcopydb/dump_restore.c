@@ -1610,8 +1610,8 @@ copydb_create_pending_fkey(CreateFKContext *context)
 	if (notValid)
 	{
 		++context->notValid;
-		log_warn("Created foreign key %s NOT VALID in %" PRIu64 "s: "
-				 "new rows are checked, the existing ones are not",
+		log_warn("Created foreign key %s NOT VALID, new rows are checked and "
+				 "the existing ones are not, in %" PRIu64 "s",
 				 name,
 				 (uint64_t) time(NULL) - start);
 	}
@@ -1922,8 +1922,7 @@ copydb_fkey_missing_hook(void *ctx, char *line)
 	{
 		const char *name = json_object_get_string(jsObj, "name");
 
-		log_error(FKEY_NOT_CREATED_PREFIX "%s, see \"%s\"; fix the rows it "
-				  "rejects, then create the foreign key by hand",
+		log_error(FKEY_NOT_CREATED_PREFIX "%s, see \"%s\"",
 				  name != NULL ? name : "",
 				  context->filename);
 		context->missing = true;
