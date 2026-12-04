@@ -58,6 +58,13 @@ typedef struct FKMissingContext
 	bool missing;
 } FKMissingContext;
 
+typedef struct FKUnvalidatedContext
+{
+	const char *filename;
+	const char *name;
+	bool found;
+} FKUnvalidatedContext;
+
 typedef enum
 {
 	FKEY_MISSING = 0,
@@ -87,6 +94,8 @@ static bool copydb_report_fkey_unvalidated(const char *filename,
 										   const char *name,
 										   FKError *refusal);
 static bool copydb_report_fkey_line(const char *filename, JSON_Value *js);
+static bool copydb_fkey_was_unvalidated(const char *filename, const char *name);
+static bool copydb_fkey_unvalidated_hook(void *ctx, char *line);
 
 static bool copydb_write_own_publications(CopyDataSpec *specs,
 										  const char *snapshot);
@@ -1529,17 +1538,49 @@ copydb_create_pending_fkey(CreateFKContext *context)
 	bool alreadyNotValid = false;
 	char *notValidSQL = copydb_fkey_not_valid_sql(sql, &alreadyNotValid);
 
-	/*
-	 * A key the source holds NOT VALID, and every key in skip mode, is on the
-	 * target as it must be. One whose SQL asks for a valid key was left this
-	 * way by an attempt that died after creating it: 42710 is all it returns.
-	 */
+	/* the target holds the key already, so only its provenance decides */
 	if (state == FKEY_NOT_VALIDATED)
 	{
-		if (notValidSQL == NULL || context->skip)
+		/*
+		 * Skip mode asks for this state, so the key counts towards what the
+		 * target holds unvalidated and not towards what this run created: a
+		 * resume must report the state of the target, not of its own work.
+		 */
+		if (context->skip)
+		{
+			if (alreadyNotValid)
+			{
+				++context->existing;
+			}
+			else
+			{
+				++context->unvalidated;
+			}
+
+			log_debug("Skipping foreign key %s, the target holds it NOT VALID",
+					  name);
+			return true;
+		}
+
+		/*
+		 * Three causes leave the same NOT VALID key on the target, and
+		 * pg_constraint tells them apart in none of them: our report is the
+		 * only record of one this tool left that way on purpose.
+		 */
+		if (copydb_fkey_was_unvalidated(paths->fkUnvalidatedFilename, name))
 		{
 			++context->existing;
-			log_debug("Skipping foreign key %s, the target holds it NOT VALID",
+			log_info("Keeping foreign key %s NOT VALID, a previous run with "
+					 "--skip-fk-validation left it so: run "
+					 "ALTER TABLE ... VALIDATE CONSTRAINT to check those rows",
+					 name);
+			return true;
+		}
+
+		if (notValidSQL == NULL)
+		{
+			++context->existing;
+			log_debug("Skipping foreign key %s, the source holds it NOT VALID",
 					  name);
 			return true;
 		}
@@ -2038,6 +2079,70 @@ copydb_report_fkey_line(const char *filename, JSON_Value *js)
 	}
 
 	return success;
+}
+
+
+/*
+ * copydb_fkey_was_unvalidated returns whether the report of this work
+ * directory names the foreign key. A fresh work directory has no report, and
+ * then a NOT VALID key on the target reads as one no run of ours asked for.
+ */
+static bool
+copydb_fkey_was_unvalidated(const char *filename, const char *name)
+{
+	FKUnvalidatedContext context = { .filename = filename, .name = name };
+
+	if (!file_exists(filename))
+	{
+		return false;
+	}
+
+	if (!file_iter_lines(filename, &context, copydb_fkey_unvalidated_hook))
+	{
+		/* errors have already been logged */
+		log_warn("Failed to read \"%s\": foreign key %s counts as one that no "
+				 "run of ours left NOT VALID",
+				 filename,
+				 name);
+		return false;
+	}
+
+	return context.found;
+}
+
+
+/*
+ * copydb_fkey_unvalidated_hook looks for the foreign key in one line of the
+ * report.
+ */
+static bool
+copydb_fkey_unvalidated_hook(void *ctx, char *line)
+{
+	FKUnvalidatedContext *context = (FKUnvalidatedContext *) ctx;
+
+	if (*line == '\0' || context->found)
+	{
+		return true;
+	}
+
+	JSON_Value *js = json_parse_string(line);
+	JSON_Object *jsObj = json_value_get_object(js);
+	const char *name = json_object_get_string(jsObj, "name");
+
+	if (name == NULL)
+	{
+		log_warn("Cannot read a line of the report \"%s\": %s",
+				 context->filename,
+				 line);
+	}
+	else if (streq(name, context->name))
+	{
+		context->found = true;
+	}
+
+	json_value_free(js);
+
+	return true;
 }
 
 
