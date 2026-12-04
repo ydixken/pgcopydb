@@ -136,15 +136,24 @@ pgcopydb restore post-data --dir "${dir}" --resume --not-consistent --no-owner \
 cat "${log4}"
 check 'restore post-data exit code' "${want_rc}" "${rc}"
 
-log5=/tmp/fk-violation-copy.log
+log5=/tmp/fk-violation-restore-schema.log
 rc=0
-pgcopydb copy db --dir /tmp/fk-violation-copy --drop-if-exists --no-owner \
+pgcopydb restore schema --dir "${dir}" --resume --not-consistent --no-owner \
          > "${log5}" 2>&1 || rc=$?
 cat "${log5}"
+check 'restore schema exit code' "${want_rc}" "${rc}"
+
+# copy db is cli_clone under another name, so this one guards against a
+# regression rather than covering a path of its own
+log6=/tmp/fk-violation-copy.log
+rc=0
+pgcopydb copy db --dir /tmp/fk-violation-copy --drop-if-exists --no-owner \
+         > "${log6}" 2>&1 || rc=$?
+cat "${log6}"
 check 'copy db exit code' "${want_rc}" "${rc}"
 if [ "${want_rc}" -ne 0 ]; then
     check 'copy db names the foreign key left out' yes \
-          "$(logged 'Foreign key not created: .*pt_parent_fk' "${log5}")"
+          "$(logged 'Foreign key not created: .*pt_parent_fk' "${log6}")"
 fi
 
 #
@@ -156,16 +165,16 @@ if [ "${want_rc}" -ne 0 ]; then
     sql "${TGT}" -c 'delete from fkv.pt where pid not in (select id from fkv.parent)' \
                  -c 'alter table fkv.pt add constraint pt_parent_fk
                      foreign key (pid) references fkv.parent (id)'
-    log6=/tmp/fk-violation-repaired.log
+    log9=/tmp/fk-violation-repaired.log
     rc=0
     pgcopydb clone --dir "${dir}" --resume --not-consistent --no-owner \
-             > "${log6}" 2>&1 || rc=$?
-    cat "${log6}"
+             > "${log9}" 2>&1 || rc=$?
+    cat "${log9}"
     check 'a repaired foreign key exits 0' 0 "${rc}"
     check 'a repaired foreign key is not reported' 0 \
-          "$(grep -c 'Foreign key not created: ' "${log6}" || true)"
+          "$(grep -c 'Foreign key not created: ' "${log9}" || true)"
     check 'the stale report line is called out' yes \
-          "$(logged 'the report line is stale' "${log6}")"
+          "$(logged 'the report line is stale' "${log9}")"
 fi
 
 # the old behaviour stays one variable away
