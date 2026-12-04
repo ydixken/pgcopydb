@@ -16,8 +16,8 @@ create table fkv.ok (id bigint primary key, pid bigint references fkv.parent (id
 insert into fkv.ok select g, g from generate_series(1, 300) g;
 
 -- no primary key: post-data restores a partitioned table's own primary key
--- again on a rerun, which fails with "multiple primary keys", and the second
--- attempt below needs post-data to get through to the foreign keys.
+-- again on a rerun, which fails with "multiple primary keys" (issue #59), and
+-- the second attempt below needs post-data to reach the foreign keys.
 create table fkv.pt (id bigint, pid bigint) partition by range (id);
 create table fkv.pt_1 partition of fkv.pt for values from (0) to (1000000);
 alter table fkv.pt
