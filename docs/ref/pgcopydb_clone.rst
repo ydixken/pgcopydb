@@ -700,18 +700,28 @@ The following options are available to ``pgcopydb clone``:
   ``pgcopydb compare schema`` does not look at foreign keys at all, so it will
   not tell you that the target holds one that is not validated.
 
-  A later run of the same work directory without this option does not validate
-  those foreign keys either, and it must not: it reads
-  ``schema/fkeys-unvalidated.json`` and leaves a foreign key that the report
-  names where it is, rather than calling intact rows a violation. ``ALTER TABLE
-  ... VALIDATE CONSTRAINT`` is the way to validate them. That provenance lives
-  in the work directory, so a run that starts from an empty one treats a
-  ``NOT VALID`` foreign key it finds on the target as one it did not make.
+  A later run of the same work directory without this option leaves those
+  foreign keys alone as long as its pass creates them without ``--clean``: it
+  reads ``schema/fkeys-unvalidated.json`` and keeps a foreign key that the
+  report names where it is, rather than calling intact rows a violation.
+  ``ALTER TABLE ... VALIDATE CONSTRAINT`` is then the way to validate them.
+  That provenance lives in the work directory, so a run that starts from an
+  empty one treats a ``NOT VALID`` foreign key it finds on the target as one it
+  did not make.
+
+  A pass that restores with ``--clean --if-exists`` is the exception. It drops
+  each foreign key and creates it as the dump has it, which validates it and
+  pays for the scan. The foreign key pass of the WAL workers does exactly that
+  when ``schema/fkeys.done`` is gone, so that it can repair a pass which
+  stopped halfway.
 
   A resumed run carries this option only when you pass it again, as with every
   other option: pgcopydb reads them from the command line and not from the work
-  directory. A continued run without it does not validate those foreign keys,
-  it leaves them where the report says they belong.
+  directory. On the repair path above that is the difference between foreign
+  keys that stay ``NOT VALID`` and foreign keys that are validated again.
+
+  A foreign key that the source holds ``NOT ENFORCED`` is rewritten as well:
+  PostgreSQL 18 accepts ``NOT ENFORCED NOT VALID``.
 
   Where Postgres refuses ``NOT VALID``, on a partitioned table before Postgres
   18, the foreign key is created with its scan, which is slow but complete, and
