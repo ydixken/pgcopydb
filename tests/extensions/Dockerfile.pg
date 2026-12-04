@@ -2,6 +2,7 @@ ARG PGVERSION=16
 FROM postgres:${PGVERSION}
 
 ARG PGVERSION=16
+COPY ["ext space.control", "ext space--1.0.sql", "/usr/share/postgresql/${PGVERSION}/extension/"]
 RUN apt-get update \
   && apt-get install -y --no-install-recommends \
       postgresql-${PGVERSION}-wal2json \

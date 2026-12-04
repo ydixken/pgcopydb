@@ -182,3 +182,116 @@ pgcopydb clone \
 extcount=$(psql -At ${PGCOPYDB_TARGET_PGURI_SU} \
     -c "SELECT count(*) FROM pg_extension WHERE extname IN ('intarray', 'postgis', 'hstore')" | tr -d ' \n')
 test "${extcount}" = "3"
+
+# Extension member ACLs must not survive exclusion. Include quoted names,
+# column privileges and overloaded functions, and retain unrelated grants.
+psql -v ON_ERROR_STOP=1 ${PGCOPYDB_SOURCE_PGURI_SU} <<'EOF'
+CREATE SCHEMA "extension acl";
+CREATE VIEW "extension acl"."view "" name" AS SELECT 1 AS id;
+ALTER EXTENSION intarray ADD VIEW "extension acl"."view "" name";
+GRANT SELECT ON "extension acl"."view "" name" TO pagila;
+GRANT SELECT (id) ON "extension acl"."view "" name" TO pagila;
+CREATE FUNCTION "extension acl"."function "" name"(integer)
+  RETURNS integer LANGUAGE sql AS 'SELECT $1';
+CREATE FUNCTION "extension acl"."function "" name"(text)
+  RETURNS text LANGUAGE sql AS 'SELECT $1';
+ALTER EXTENSION intarray ADD FUNCTION "extension acl"."function "" name"(integer);
+REVOKE ALL ON FUNCTION "extension acl"."function "" name"(integer) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION "extension acl"."function "" name"(integer) TO pagila;
+REVOKE ALL ON FUNCTION "extension acl"."function "" name"(text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION "extension acl"."function "" name"(text) TO pagila;
+CREATE TABLE public.acl_control (id integer);
+GRANT SELECT ON public.acl_control TO pagila;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO pagila;
+REVOKE ALL ON FUNCTION foo.hstore(text, text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION foo.hstore(text, text) TO pagila;
+REVOKE ALL ON LANGUAGE plpgsql FROM PUBLIC;
+GRANT USAGE ON LANGUAGE plpgsql TO pagila;
+EOF
+
+for mode in exclude include-only; do
+    psql -v ON_ERROR_STOP=1 ${POSTGRES_TARGET} -c "DROP DATABASE pagila WITH (FORCE)"
+    psql -v ON_ERROR_STOP=1 ${POSTGRES_TARGET} -c "CREATE DATABASE pagila OWNER pagila"
+
+    pgcopydb clone \
+        --source ${PGCOPYDB_SOURCE_PGURI_SU} \
+        --target ${PGCOPYDB_TARGET_PGURI_SU} \
+        --filters /usr/src/pgcopydb/${mode}-extension.ini \
+        --dir /tmp/pgcopydb-acl-${mode} --restart --debug
+
+    psql -v ON_ERROR_STOP=1 -At ${PGCOPYDB_TARGET_PGURI_SU} <<'EOF' | grep -qx 't|t|t|t|t|t'
+SELECT NOT EXISTS (SELECT FROM pg_extension WHERE extname = 'intarray'),
+       EXISTS (SELECT FROM pg_extension WHERE extname = 'hstore'),
+       has_table_privilege('pagila', 'public.acl_control', 'SELECT'),
+       has_function_privilege('pagila', '"extension acl"."function "" name"(text)', 'EXECUTE'),
+       has_function_privilege('pagila', 'foo.hstore(text,text)', 'EXECUTE'),
+       EXISTS (SELECT FROM pg_default_acl
+                WHERE defaclnamespace = 'public'::regnamespace
+                  AND defaclacl::text LIKE '%pagila%');
+EOF
+    language_acl=$(psql -v ON_ERROR_STOP=1 -At ${PGCOPYDB_TARGET_PGURI_SU} \
+        -c "SELECT COALESCE(lanacl::text LIKE '%pagila%', false) FROM pg_language WHERE lanname = 'plpgsql'")
+    if [ "${mode}" = exclude ]; then
+        test "${language_acl}" = t
+    else
+        test "${language_acl}" = f
+    fi
+done
+
+psql -v ON_ERROR_STOP=1 ${PGCOPYDB_SOURCE_PGURI_SU} <<'EOF'
+CREATE EXTENSION "ext space";
+GRANT SELECT ON public."member space" TO pagila;
+EOF
+psql -v ON_ERROR_STOP=1 ${POSTGRES_TARGET} -c "DROP DATABASE pagila WITH (FORCE)"
+psql -v ON_ERROR_STOP=1 ${POSTGRES_TARGET} -c "CREATE DATABASE pagila OWNER pagila"
+pgcopydb clone \
+    --source ${PGCOPYDB_SOURCE_PGURI_SU} \
+    --target ${PGCOPYDB_TARGET_PGURI_SU} \
+    --filters /usr/src/pgcopydb/exclude-spaced-extension.ini \
+    --dir /tmp/pgcopydb-acl-spaced --restart --debug
+psql -v ON_ERROR_STOP=1 -At ${PGCOPYDB_TARGET_PGURI_SU} \
+    -c "SELECT NOT EXISTS (SELECT FROM pg_extension WHERE extname = 'ext space')" \
+    | grep -qx t
+
+psql -v ON_ERROR_STOP=1 ${POSTGRES_TARGET} -c "DROP DATABASE pagila WITH (FORCE)"
+psql -v ON_ERROR_STOP=1 ${POSTGRES_TARGET} -c "CREATE DATABASE pagila OWNER pagila"
+if pgcopydb clone \
+    --source ${PGCOPYDB_SOURCE_PGURI_SU} \
+    --target ${PGCOPYDB_TARGET_PGURI_SU} \
+    --filters /usr/src/pgcopydb/exclude-spaced-extension.ini \
+    --not-consistent --dir /tmp/pgcopydb-acl-no-snapshot --restart \
+    > /tmp/pgcopydb-acl-no-snapshot.log 2>&1; then
+    echo "Expected extension filtering without a snapshot to fail"
+    exit 1
+fi
+grep -q 'Extension filtering requires a shared source snapshot' \
+    /tmp/pgcopydb-acl-no-snapshot.log
+
+# pg_restore's text list does not quote schemas or owners. Do not remove an
+# unrelated ACL when two different objects have the same displayed identity.
+psql -v ON_ERROR_STOP=1 ${PGCOPYDB_SOURCE_PGURI_SU} <<'EOF'
+CREATE ROLE "b TABLE y acl_collision_owner";
+CREATE ROLE acl_collision_owner;
+CREATE SCHEMA a;
+CREATE SCHEMA "a TABLE x b";
+CREATE VIEW a.x AS SELECT 1 AS id;
+CREATE VIEW "a TABLE x b".y AS SELECT 1 AS id;
+ALTER EXTENSION intarray ADD VIEW a.x;
+ALTER VIEW a.x OWNER TO "b TABLE y acl_collision_owner";
+ALTER VIEW "a TABLE x b".y OWNER TO acl_collision_owner;
+GRANT SELECT ON a.x TO pagila;
+GRANT SELECT ON "a TABLE x b".y TO pagila;
+EOF
+
+psql -v ON_ERROR_STOP=1 ${POSTGRES_TARGET} -c "DROP DATABASE pagila WITH (FORCE)"
+psql -v ON_ERROR_STOP=1 ${POSTGRES_TARGET} -c "CREATE DATABASE pagila OWNER pagila"
+if pgcopydb clone \
+    --source ${PGCOPYDB_SOURCE_PGURI_SU} \
+    --target ${PGCOPYDB_TARGET_PGURI_SU} \
+    --filters /usr/src/pgcopydb/exclude-extension.ini \
+    --dir /tmp/pgcopydb-acl-ambiguous --restart --debug \
+    > /tmp/pgcopydb-acl-ambiguous.log 2>&1; then
+    echo "Expected an ambiguous ACL identity to fail"
+    exit 1
+fi
+grep -q 'Ambiguous pg_restore ACL identity' /tmp/pgcopydb-acl-ambiguous.log

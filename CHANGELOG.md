@@ -46,6 +46,10 @@ filter INI files, and arm64 Docker images.
 * Use our own memory area for editing libpq error messages (#903)
 
 ### Fix
+* Exclude ACLs of filtered-out extension members without dropping other grants.
+  Extension filters require two additional snapshot-consistent schema inventories;
+  they require a shared source snapshot, ambiguous archive identities fail
+  safely, and existing dumps without the inventories must be recreated.
 * Fix client_encoding forced to UTF-8 breaking COPY from SQL_ASCII source databases (#874)
 * Fix missing --split-tables-larger-than and --split-max-parts in copy table-data help (#921)
 * Fix LOCK TABLE failure aborting COPY worker transaction; recover with SAVEPOINT (#875)

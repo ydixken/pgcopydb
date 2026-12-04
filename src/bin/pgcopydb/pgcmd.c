@@ -355,37 +355,29 @@ set_psql_from_pg_config(PostgresPaths *pgPaths)
  * Call pg_dump and get the given pre-data and post-data sections of
  * the dump into the target file.
  */
-bool
-pg_dump_db(PostgresPaths *pgPaths,
-		   ConnStrings *connStrings,
-		   const char *snapshot,
-		   SourceFilters *filters,
-		   DatabaseCatalog *filtersDB,
-		   const char *filename)
+static bool
+pg_dump_db_internal(PostgresPaths *pgPaths,
+					ConnStrings *connStrings,
+					const char *snapshot,
+					SourceFilters *filters,
+					SourceFilterExtensionList *extensions,
+					bool extensionAcls,
+					const char *filename)
 {
-	char *args[PG_CMD_MAX_ARG];
+	size_t argCapacity = PG_CMD_MAX_ARG;
+	if (extensionAcls)
+	{
+		argCapacity += (size_t) extensions->count * 2;
+	}
+	char **args = calloc(argCapacity, sizeof(char *));
+	if (args == NULL)
+	{
+		log_error(ALLOCATION_FAILED_ERROR);
+		return false;
+	}
 	int argsIndex = 0;
 
 	char command[BUFSIZE] = { 0 };
-
-	char *PGPASSWORD = NULL;
-	bool pgpassword_found_in_env = env_exists("PGPASSWORD");
-
-	if (!env_exists("PGCONNECT_TIMEOUT"))
-	{
-		setenv("PGCONNECT_TIMEOUT", POSTGRES_CONNECT_TIMEOUT, 1);
-	}
-
-	/* override PGPASSWORD environment variable if the pguri contains one */
-	if (connStrings->safeSourcePGURI.password != NULL)
-	{
-		if (pgpassword_found_in_env && !get_env_dup("PGPASSWORD", &PGPASSWORD))
-		{
-			/* errors have already been logged */
-			return false;
-		}
-		setenv("PGPASSWORD", connStrings->safeSourcePGURI.password, 1);
-	}
 
 	args[argsIndex++] = (char *) pgPaths->pg_dump;
 	args[argsIndex++] = "-Fc";
@@ -405,8 +397,31 @@ pg_dump_db(PostgresPaths *pgPaths,
 	args[argsIndex++] = "--section=pre-data";
 	args[argsIndex++] = "--section=post-data";
 
+	if (extensionAcls)
+	{
+		/*
+		 * Select no ordinary schema objects, while -e selects the requested
+		 * extensions and their ACLs. This also works with pg_dump 14-16.
+		 */
+		args[argsIndex++] = "--schema=pg_catalog";
+		args[argsIndex++] = "--exclude-schema=pg_catalog";
+
+		for (int i = 0; i < extensions->count; i++)
+		{
+			char *name = pgsql_escape_identifier(NULL, extensions->array[i].extname);
+
+			if (name == NULL)
+			{
+				return false;
+			}
+
+			args[argsIndex++] = "--extension";
+			args[argsIndex++] = name;
+		}
+	}
+
 	/* apply [include-only-schema] filtering */
-	for (int i = 0; i < filters->includeOnlySchemaList.count; i++)
+	for (int i = 0; !extensionAcls && i < filters->includeOnlySchemaList.count; i++)
 	{
 		char *restoreListName =
 			filters->includeOnlySchemaList.array[i].restoreListName;
@@ -425,7 +440,7 @@ pg_dump_db(PostgresPaths *pgPaths,
 	}
 
 	/* apply [exclude-schema] filtering */
-	for (int i = 0; i < filters->excludeSchemaList.count; i++)
+	for (int i = 0; !extensionAcls && i < filters->excludeSchemaList.count; i++)
 	{
 		char *restoreListName =
 			filters->excludeSchemaList.array[i].restoreListName;
@@ -449,6 +464,25 @@ pg_dump_db(PostgresPaths *pgPaths,
 	args[argsIndex++] = (char *) connStrings->safeSourcePGURI.pguri;
 
 	args[argsIndex] = NULL;
+
+	char *PGPASSWORD = NULL;
+	bool pgpassword_found_in_env = env_exists("PGPASSWORD");
+
+	if (!env_exists("PGCONNECT_TIMEOUT"))
+	{
+		setenv("PGCONNECT_TIMEOUT", POSTGRES_CONNECT_TIMEOUT, 1);
+	}
+
+	/* override PGPASSWORD environment variable if the pguri contains one */
+	if (connStrings->safeSourcePGURI.password != NULL)
+	{
+		if (pgpassword_found_in_env && !get_env_dup("PGPASSWORD", &PGPASSWORD))
+		{
+			/* errors have already been logged */
+			return false;
+		}
+		setenv("PGPASSWORD", connStrings->safeSourcePGURI.password, 1);
+	}
 
 	/*
 	 * We do not want to call setsid() when running pg_dump.
@@ -488,6 +522,29 @@ pg_dump_db(PostgresPaths *pgPaths,
 	}
 
 	return true;
+}
+
+bool
+pg_dump_db(PostgresPaths *pgPaths,
+		   ConnStrings *connStrings,
+		   const char *snapshot,
+		   SourceFilters *filters,
+		   DatabaseCatalog *filtersDB,
+		   const char *filename)
+{
+	return pg_dump_db_internal(pgPaths, connStrings, snapshot, filters,
+							   NULL, false, filename);
+}
+
+bool
+pg_dump_extension_acls(PostgresPaths *pgPaths,
+					   ConnStrings *connStrings,
+					   const char *snapshot,
+					   SourceFilterExtensionList *extensions,
+					   const char *filename)
+{
+	return pg_dump_db_internal(pgPaths, connStrings, snapshot, NULL,
+							   extensions, true, filename);
 }
 
 
@@ -1616,6 +1673,12 @@ parse_archive_list_entry(ArchiveContentItem *item, const char *line)
 	if (item->desc == ARCHIVE_TAG_ACL ||
 		item->desc == ARCHIVE_TAG_COMMENT)
 	{
+		item->rawRestoreListName = strdup(token.ptr);
+		if (item->rawRestoreListName == NULL)
+		{
+			log_error(ALLOCATION_FAILED_ERROR);
+			return false;
+		}
 		item->isCompositeTag = true;
 
 		/* backwards compatibility */
@@ -1628,8 +1691,16 @@ parse_archive_list_entry(ArchiveContentItem *item, const char *line)
 			item->tagKind = ARCHIVE_TAG_KIND_COMMENT;
 		}
 
-		/* ignore errors, that's stuff we don't support yet (no need to) */
-		(void) parse_archive_acl_or_comment(token.ptr, item);
+		/* Other object types may not have a dedicated parser. */
+		if (!parse_archive_acl_or_comment(token.ptr, item) &&
+			item->tagType == ARCHIVE_TAG_TYPE_EXTENSION)
+		{
+			return false;
+		}
+		if (item->restoreListName == NULL)
+		{
+			item->restoreListName = item->rawRestoreListName;
+		}
 	}
 	else
 	{
@@ -1774,6 +1845,22 @@ parse_archive_acl_or_comment(char *ptr, ArchiveContentItem *item)
 {
 	log_trace("parse_archive_acl_or_comment: \"%s\"", ptr);
 
+	/*
+	 * Only global SCHEMA and EXTENSION entries need special handling below.
+	 * Schema names in pg_restore's list are not quoted and can contain spaces.
+	 */
+	if (ptr[0] != '-' || ptr[1] != ' ')
+	{
+		item->restoreListName = strdup(ptr);
+		if (item->restoreListName == NULL)
+		{
+			log_error(ALLOCATION_FAILED_ERROR);
+			return false;
+		}
+		item->tagType = ARCHIVE_TAG_TYPE_OTHER;
+		return true;
+	}
+
 	ArchiveToken token = { .ptr = ptr };
 
 	/*
@@ -1800,20 +1887,6 @@ parse_archive_acl_or_comment(char *ptr, ArchiveContentItem *item)
 			return false;
 		}
 	}
-	else
-	{
-		/* advance manually past the schema-name identifier and the space */
-		while (*token.ptr != '\0' && *token.ptr != ' ')
-		{
-			++token.ptr;
-		}
-
-		if (*token.ptr == ' ')
-		{
-			++token.ptr;
-		}
-	}
-
 	/*
 	 * Now parse the composite item description tag.
 	 */
@@ -1855,15 +1928,14 @@ parse_archive_acl_or_comment(char *ptr, ArchiveContentItem *item)
 		 * the extension's name.
 		 */
 		char *extname = token.ptr + 1;
-		char *space = strchr(extname, ' ');
+		size_t len = strlen(extname);
 
-		/* if the file has been pre-processed and trailing spaces removed... */
-		if (space != NULL)
+		/* The final space separates the name from the empty owner field. */
+		if (len > 0 && extname[len - 1] == ' ')
 		{
-			*space = '\0';
+			extname[--len] = '\0';
 		}
 
-		int len = strlen(extname);
 		int bytes = len + 1;
 
 		item->restoreListName = (char *) calloc(bytes, sizeof(char));
@@ -1874,9 +1946,12 @@ parse_archive_acl_or_comment(char *ptr, ArchiveContentItem *item)
 			return false;
 		}
 
-		/* an extension's pg_restore list name is just its name */
-		sformat(item->restoreListName, bytes, "%s", extname);
 		item->tagType = ARCHIVE_TAG_TYPE_EXTENSION;
+		if (!unquote_role_name(extname, item->restoreListName, bytes))
+		{
+			log_error("Failed to parse extension identifier \"%s\"", extname);
+			return false;
+		}
 	}
 	else
 	{

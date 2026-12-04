@@ -6,6 +6,7 @@ COPY ./ddl.sql ddl.sql
 COPY ./countries.sql countries.sql
 COPY ./exclude-extension.ini exclude-extension.ini
 COPY ./include-only-extension.ini include-only-extension.ini
+COPY ./exclude-spaced-extension.ini exclude-spaced-extension.ini
 
 USER docker
 CMD ["/usr/src/pgcopydb/copydb.sh"]

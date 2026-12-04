@@ -60,6 +60,277 @@ static bool copydb_report_fkey_violation(const char *filename,
 static bool copydb_write_own_publications(CopyDataSpec *specs,
 										  const char *snapshot);
 
+typedef struct ExcludedExtensions
+{
+	SourceFilters *filters;
+	SourceFilterExtensionList list;
+	int builtins;
+	int excludedBuiltins;
+} ExcludedExtensions;
+
+typedef struct ExtensionAcl
+{
+	char *name;
+	int selected;
+	int baseline;
+	int mainCount;
+	UT_hash_handle hh;
+} ExtensionAcl;
+
+typedef enum ExtensionAclPass
+{
+	EXTENSION_ACL_SELECTED,
+	EXTENSION_ACL_BASELINE,
+	EXTENSION_ACL_MAIN
+} ExtensionAclPass;
+
+static bool copydb_collect_excluded_extension(void *ctx, SourceExtension *ext);
+static bool copydb_prepare_extension_acls(CopyDataSpec *specs, const char *snapshot);
+static bool copydb_load_extension_acls(CopyDataSpec *specs, const char *mainList,
+									   ExtensionAcl **acls);
+static bool copydb_extension_acl_list_hook(void *ctx, ArchiveContentItem *item);
+
+typedef struct ExtensionAclContext
+{
+	ExtensionAcl *acls;
+	ExtensionAclPass mode;
+} ExtensionAclContext;
+
+static bool
+copydb_has_extension_filter(SourceFilters *filters)
+{
+	return filters->excludeExtensionList.count > 0 ||
+		   filters->includeOnlyExtensionList.count > 0;
+}
+
+static bool
+copydb_collect_excluded_extension(void *ctx, SourceExtension *ext)
+{
+	ExcludedExtensions *selected = ctx;
+	SourceFilterExtensionList *incl = &selected->filters->includeOnlyExtensionList;
+	SourceFilterExtensionList *excl = &selected->filters->excludeExtensionList;
+	bool keep = incl->count == 0;
+
+	for (int i = 0; i < incl->count; i++)
+	{
+		if (streq(ext->extname, incl->array[i].extname))
+		{
+			keep = true;
+		}
+	}
+	for (int i = 0; i < excl->count; i++)
+	{
+		if (streq(ext->extname, excl->array[i].extname))
+		{
+			keep = false;
+		}
+	}
+
+	/* pg_dump uses FirstNormalObjectId as the initdb-object boundary. */
+	if (ext->oid < 16384)
+	{
+		selected->builtins++;
+		if (!keep)
+		{
+			selected->excludedBuiltins++;
+		}
+	}
+
+	if (!keep)
+	{
+		size_t count = selected->list.count + 1;
+		SourceFilterExtension *array =
+			realloc(selected->list.array, count * sizeof(SourceFilterExtension));
+
+		if (array == NULL)
+		{
+			log_error(ALLOCATION_FAILED_ERROR);
+			return false;
+		}
+		selected->list.array = array;
+		strlcpy(array[selected->list.count].extname, ext->extname,
+				sizeof(array[selected->list.count].extname));
+		selected->list.count++;
+	}
+	return true;
+}
+
+static bool
+copydb_excluded_extensions(CopyDataSpec *specs, ExcludedExtensions *selected)
+{
+	selected->filters = &specs->filters;
+	if (!catalog_iter_s_extension(&specs->catalogs.filter, selected,
+								  &copydb_collect_excluded_extension))
+	{
+		return false;
+	}
+	if (selected->excludedBuiltins > 0 &&
+		selected->excludedBuiltins != selected->builtins)
+	{
+		log_error("Cannot safely distinguish ACLs of excluded and retained "
+				  "built-in extensions");
+		return false;
+	}
+	return true;
+}
+
+static bool
+copydb_extension_acl_paths(CopyDataSpec *specs, char *dump, char *list,
+						   char *baselineDump, char *baselineList)
+{
+	char *base = specs->dumpPaths.dumpFilename;
+	if (snprintf(dump, MAXPGPATH, "%s.ext-acls.dump", base) >= MAXPGPATH ||
+		snprintf(list, MAXPGPATH, "%s.ext-acls.list", base) >= MAXPGPATH ||
+		snprintf(baselineDump, MAXPGPATH, "%s.ext-baseline.dump", base) >= MAXPGPATH ||
+		snprintf(baselineList, MAXPGPATH, "%s.ext-baseline.list", base) >= MAXPGPATH)
+	{
+		log_error("Extension ACL archive path is too long");
+		return false;
+	}
+	return true;
+}
+
+static bool
+copydb_prepare_extension_acls(CopyDataSpec *specs, const char *snapshot)
+{
+	if (!copydb_has_extension_filter(&specs->filters))
+	{
+		return true;
+	}
+	if (snapshot == NULL || IS_EMPTY_STRING_BUFFER(snapshot))
+	{
+		log_error("Extension filtering requires a shared source snapshot to "
+				  "identify member ACLs safely");
+		return false;
+	}
+
+	ExcludedExtensions selected = { 0 };
+	char dump[MAXPGPATH], list[MAXPGPATH], baseDump[MAXPGPATH], baseList[MAXPGPATH];
+	SourceFilterExtensionList empty = { 0 };
+
+	if (!copydb_excluded_extensions(specs, &selected) ||
+		!copydb_extension_acl_paths(specs, dump, list, baseDump, baseList))
+	{
+		return false;
+	}
+	if (selected.list.count == 0)
+	{
+		return write_file("", 0, list) && write_file("", 0, baseList);
+	}
+	if (!pg_dump_extension_acls(&specs->pgPaths, &specs->connStrings, snapshot,
+								&selected.list, dump) ||
+		!pg_restore_list(&specs->pgPaths, dump, list) ||
+		!pg_dump_extension_acls(&specs->pgPaths, &specs->connStrings, snapshot,
+								&empty, baseDump) ||
+		!pg_restore_list(&specs->pgPaths, baseDump, baseList))
+	{
+		log_error("Failed to collect ACLs of excluded extensions");
+		return false;
+	}
+	return true;
+}
+
+static bool
+copydb_extension_acl_list_hook(void *ctx, ArchiveContentItem *item)
+{
+	ExtensionAclContext *context = ctx;
+	ExtensionAcl *acl = NULL;
+
+	if (item->desc != ARCHIVE_TAG_ACL || item->rawRestoreListName == NULL)
+	{
+		return true;
+	}
+	HASH_FIND_STR(context->acls, item->rawRestoreListName, acl);
+	if (acl == NULL && context->mode == EXTENSION_ACL_SELECTED)
+	{
+		acl = calloc(1, sizeof(ExtensionAcl));
+		if (acl == NULL || (acl->name = strdup(item->rawRestoreListName)) == NULL)
+		{
+			log_error(ALLOCATION_FAILED_ERROR);
+			return false;
+		}
+		HASH_ADD_KEYPTR(hh, context->acls, acl->name, strlen(acl->name), acl);
+	}
+	if (acl != NULL)
+	{
+		switch (context->mode)
+		{
+			case EXTENSION_ACL_SELECTED:
+				acl->selected++;
+				break;
+			case EXTENSION_ACL_BASELINE:
+				acl->baseline++;
+				break;
+			case EXTENSION_ACL_MAIN:
+				acl->mainCount++;
+				break;
+		}
+	}
+	return true;
+}
+
+static bool
+copydb_load_extension_acls(CopyDataSpec *specs, const char *mainList,
+						   ExtensionAcl **acls)
+{
+	if (!copydb_has_extension_filter(&specs->filters))
+	{
+		return true;
+	}
+
+	ExcludedExtensions selected = { 0 };
+	char dump[MAXPGPATH], list[MAXPGPATH], baseDump[MAXPGPATH], baseList[MAXPGPATH];
+	ExtensionAclContext context = { 0 };
+
+	if (!copydb_excluded_extensions(specs, &selected) ||
+		!copydb_extension_acl_paths(specs, dump, list, baseDump, baseList))
+	{
+		return false;
+	}
+	if (!file_exists(list) || !file_exists(baseList))
+	{
+		log_error("Extension ACL inventory is missing; start a fresh schema dump");
+		return false;
+	}
+	if (!archive_iter_toc(list, &context, &copydb_extension_acl_list_hook))
+	{
+		return false;
+	}
+	/* pg_dump emits initdb extension ACLs even without -e. */
+	if (selected.excludedBuiltins == 0)
+	{
+		context.mode = EXTENSION_ACL_BASELINE;
+		if (!archive_iter_toc(baseList, &context, &copydb_extension_acl_list_hook))
+		{
+			return false;
+		}
+	}
+	context.mode = EXTENSION_ACL_MAIN;
+	if (!archive_iter_toc(mainList, &context, &copydb_extension_acl_list_hook))
+	{
+		return false;
+	}
+	ExtensionAcl *acl, *tmp;
+	HASH_ITER(hh, context.acls, acl, tmp)
+	{
+		int excluded = acl->selected - acl->baseline;
+		if (excluded <= 0)
+		{
+			HASH_DEL(context.acls, acl);
+			continue;
+		}
+		/* The text list can give different objects the same displayed name. */
+		if (acl->mainCount > excluded)
+		{
+			log_error("Ambiguous pg_restore ACL identity \"%s\"; refusing to "
+					  "discard an unrelated ACL", acl->name);
+			return false;
+		}
+	}
+	*acls = context.acls;
+	return true;
+}
+
 
 /*
  * copydb_objectid_has_been_processed_already returns true when the given
@@ -147,6 +418,7 @@ copydb_dump_source_schema(CopyDataSpec *specs,
 				 specs->dumpPaths.dumpFilename);
 	}
 	else if (!copydb_write_own_publications(specs, snapshot) ||
+			 !copydb_prepare_extension_acls(specs, snapshot) ||
 			 !pg_dump_db(&(specs->pgPaths),
 						 &(specs->connStrings),
 						 snapshot,
@@ -746,6 +1018,7 @@ typedef struct RestoreListContext
 	bool prevIsFK;      /* the previous entry is an FK CONSTRAINT */
 	CatalogObject *ownPublications; /* this run's follow made them on the source */
 	int ownPublicationCount;
+	ExtensionAcl *excludedExtensionAcls;
 } RestoreListContext;
 
 
@@ -992,6 +1265,13 @@ copydb_write_restore_list(CopyDataSpec *specs, PostgresDumpSection section)
 		.separateFK = section == PG_DUMP_SECTION_POST_DATA &&
 					  copydb_fk_violations_tolerated()
 	};
+
+	if (!copydb_load_extension_acls(specs, listOutFilename,
+									&context.excludedExtensionAcls))
+	{
+		(void) fclose(out);
+		return false;
+	}
 
 	/* pg_dump puts publications in post-data */
 	if (section == PG_DUMP_SECTION_POST_DATA &&
@@ -1779,6 +2059,17 @@ copydb_write_restore_list_hook(void *ctx, ArchiveContentItem *item)
 	char *name = item->restoreListName;
 
 	bool skip = false;
+
+	if (item->desc == ARCHIVE_TAG_ACL && item->rawRestoreListName != NULL)
+	{
+		ExtensionAcl *acl = NULL;
+		HASH_FIND_STR(context->excludedExtensionAcls, item->rawRestoreListName, acl);
+		if (acl != NULL)
+		{
+			skip = true;
+			log_debug("Skipping ACL of excluded extension: %s", acl->name);
+		}
+	}
 
 	/* pg_dump writes the COMMENT on a foreign key right after it */
 	bool isFK = item->desc == ARCHIVE_TAG_FK_CONSTRAINT ||

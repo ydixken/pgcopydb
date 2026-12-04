@@ -170,6 +170,7 @@ typedef struct ArchiveContentItem
 
 	char *description;          /* malloc'ed area */
 	char *restoreListName;      /* malloc'ed area */
+	char *rawRestoreListName;   /* unmodified pg_restore list identity */
 
 	bool isCompositeTag;
 	ArchiveCompositeTagKind tagKind;
@@ -257,6 +258,12 @@ bool pg_dump_db(PostgresPaths *pgPaths,
 				SourceFilters *filters,
 				DatabaseCatalog *filtersDB,
 				const char *filename);
+
+bool pg_dump_extension_acls(PostgresPaths *pgPaths,
+							ConnStrings *connStrings,
+							const char *snapshot,
+							SourceFilterExtensionList *extensions,
+							const char *filename);
 
 bool pg_vacuumdb_analyze_only(PostgresPaths *pgPaths, ConnStrings *connStrings, int jobs);
 
