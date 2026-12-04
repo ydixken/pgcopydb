@@ -1634,6 +1634,20 @@ cli_copy_db_getopts(int argc, char **argv)
 		exit(EXIT_CODE_BAD_ARGS);
 	}
 
+	/*
+	 * The two contradict each other and no control flow can reconcile them: a
+	 * foreign key created NOT VALID never reads the rows that the other one
+	 * wants the run to fail over.
+	 */
+	if (options.skipFKValidation && !copydb_fk_violations_tolerated())
+	{
+		log_fatal("Option --skip-fk-validation cannot be used with %s=true: "
+				  "the first one declines the check that the second one "
+				  "acts on",
+				  PGCOPYDB_FAIL_ON_FK_VIOLATION);
+		exit(EXIT_CODE_BAD_ARGS);
+	}
+
 	if (!cli_prepare_pguris(&(options.connStrings)))
 	{
 		/* errors have already been logged */
